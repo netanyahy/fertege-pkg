@@ -30,7 +30,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "0.3.5"
+	version           = "0.3.6"
 )
 
 var (
@@ -1126,7 +1126,7 @@ func resolveDeps(idx *RepoIndex, inst map[string]InstalledRecord, names []string
 
 func cmdInstall(names []string, autoYes bool) error {
 	if len(names) == 0 {
-		return errors.New("usage: wcl-pkg install [-y] <pkg>...")
+		return errors.New("usage: wcl-pkg -R [-y] <pkg>...")
 	}
 	idx, err := loadIndex()
 	if err != nil {
@@ -1270,9 +1270,9 @@ Usage:
 
   sync                          Update local package index
   list [--installed]            List available or installed packages
-  search <query>                Search packages by name or description
+  -S, search <query>            Search packages by name or description
   info <pkg>                    Show package details
-  install [-y] <pkg>...         Download, verify SHA256, and install packages
+  -R, install [-y] <pkg>...     Download, verify SHA256, and install packages
   update [-y] [pkg...|all]      Update installed packages including wcl-pkg
   remove [-y] <pkg>...          Remove installed package files
 `, version, getRepoURL())
@@ -1324,9 +1324,9 @@ func main() {
 	case "list":
 		installedOnly := len(args) > 0 && (args[0] == "--installed" || args[0] == "-i")
 		err = cmdList(installedOnly)
-	case "search":
+	case "-S", "search":
 		if len(args) < 1 {
-			err = errors.New("usage: wcl-pkg search <query>")
+			err = errors.New("usage: wcl-pkg -S <query>")
 		} else {
 			err = cmdSearch(args[0])
 		}
@@ -1336,7 +1336,7 @@ func main() {
 		} else {
 			err = cmdInfo(args[0])
 		}
-	case "install":
+	case "-R", "install":
 		err = cmdInstall(args, autoYes)
 	case "update":
 		err = cmdUpdate(args, autoYes)
