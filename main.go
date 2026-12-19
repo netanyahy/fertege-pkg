@@ -30,7 +30,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "0.3.6"
+	version           = "1.0.2"
 )
 
 var (
@@ -319,6 +319,8 @@ func loadInstalled() map[string]InstalledRecord {
 		var rec InstalledRecord
 		if err := json.Unmarshal(b, &rec); err == nil && rec.Name != "" {
 			res[rec.Name] = rec
+		} else {
+			fmt.Fprintf(os.Stderr, "warning: invalid package record %s, reinstall with wcl-pkg -a %s\n", e.Name(), strings.TrimSuffix(e.Name(), ".json"))
 		}
 	}
 	return res
@@ -771,7 +773,7 @@ func installPackage(p Package) error {
 	}
 	recBytes, _ := json.MarshalIndent(rec, "", "  ")
 	recPath := filepath.Join(installedDir(), p.Name+".json")
-	if err := os.WriteFile(recPath, recBytes, 0644); err != nil {
+	if err := saveRecord(recPath, recBytes); err != nil {
 		return err
 	}
 	fmt.Printf("Installed %s (%s) [%d files]\n", p.Name, p.Version, len(installedFiles))
@@ -1073,67 +1075,125 @@ func formatSize(bytes int64) string {
 	return fmt.Sprintf("%.2f MB", float64(bytes)/(1024.0*1024.0))
 }
 
-func resolveDeps(idx *RepoIndex, inst map[string]InstalledRecord, names []string) ([]Package, error) {
+func saveRecord(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".record-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err = f.Chmod(0644); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
+}
+
+// Always visit children, including those of a current package. Only an
+// explicit install forces reinstallation of the root at the same version.
+func resolveDeps(idx *RepoIndex, inst map[string]InstalledRecord, names []string, reinstall bool) ([]Package, error) {
 	byName := make(map[string]Package, len(idx.Packages))
 	for _, p := range idx.Packages {
+		if _, ok := byName[p.Name]; ok {
+			return nil, fmt.Errorf("duplicate package %q in index", p.Name)
+		}
 		byName[p.Name] = p
 	}
 	explicit := make(map[string]bool, len(names))
 	for _, n := range names {
-		explicit[n] = true
+		explicit[n] = reinstall
 	}
-
 	var order []Package
-	state := make(map[string]int) // 0=unvisited, 1=visiting, 2=done
-
-	var visit func(string) error
-	visit = func(name string) error {
-		if state[name] != 0 {
+	seen := make(map[string]bool)
+	var visit func(string, string) error
+	visit = func(name, parent string) error {
+		if seen[name] {
 			return nil
 		}
 		p, ok := byName[name]
 		if !ok {
-			if explicit[name] {
-				return fmt.Errorf("package %q not found", name)
+			if parent != "" {
+				return fmt.Errorf("%s requires %s, missing from repository", parent, name)
 			}
-			return nil
+			return fmt.Errorf("package %q not found", name)
 		}
-		// Skip already-installed dependencies unless explicitly requested
-		if !explicit[name] {
-			if rec, ok := inst[name]; ok && rec.Version == p.Version {
-				state[name] = 2
-				return nil
-			}
-		}
-		state[name] = 1
+		seen[name] = true
 		for _, dep := range p.Deps {
-			if err := visit(dep); err != nil {
+			if err := visit(dep, name); err != nil {
 				return err
 			}
 		}
-		state[name] = 2
-		order = append(order, p)
+		rec, exists := inst[name]
+		if explicit[name] || !exists || rec.Version != p.Version {
+			order = append(order, p)
+		}
 		return nil
 	}
-
 	for _, n := range names {
-		if err := visit(n); err != nil {
+		if err := visit(n, ""); err != nil {
 			return nil, err
 		}
 	}
 	return order, nil
 }
 
+func updatePlan(idx *RepoIndex, inst map[string]InstalledRecord, args []string) ([]Package, error) {
+	roots := append([]string(nil), args...)
+	if len(args) == 0 || (len(args) == 1 && args[0] == "all") {
+		roots = nil
+		for name := range inst {
+			if _, ok := findPkg(idx, name); ok {
+				roots = append(roots, name)
+			}
+		}
+	} else {
+		for _, n := range args {
+			if _, ok := inst[n]; !ok {
+				return nil, fmt.Errorf("%s is not installed", n)
+			}
+		}
+	}
+	sort.Strings(roots)
+	return resolveDeps(idx, inst, roots, false)
+}
+
+func installPlan(plan []Package) error {
+	if os.Geteuid() != 0 {
+		return errors.New("root privileges required (run with sudo)")
+	}
+	// Fail on a missing archive or checksum mismatch before replacing files.
+	for _, p := range plan {
+		if _, err := downloadAndVerify(p); err != nil {
+			return err
+		}
+	}
+	for _, p := range plan {
+		if err := installPackage(p); err != nil {
+			return err
+		}
+	}
+	runLdconfig()
+	return nil
+}
+
 func cmdInstall(names []string, autoYes bool) error {
 	if len(names) == 0 {
-		return errors.New("usage: wcl-pkg -R [-y] <pkg>...")
+		return errors.New("usage: wcl-pkg -a [-y] <pkg>...")
 	}
 	idx, err := loadIndex()
 	if err != nil {
 		return err
 	}
 	inst := loadInstalled()
-	pkgs, err := resolveDeps(idx, inst, names)
+	pkgs, err := resolveDeps(idx, inst, names, true)
 	if err != nil {
 		return err
 	}
@@ -1150,13 +1210,20 @@ func cmdInstall(names []string, autoYes bool) error {
 		fmt.Println("Aborted.")
 		return nil
 	}
-	for _, p := range pkgs {
-		if err := installPackage(p); err != nil {
-			return err
+	return installPlan(pkgs)
+}
+
+// Only recover empty records for exact repository filenames.
+func recoverEmptyRecords(idx *RepoIndex, inst map[string]InstalledRecord) {
+	for _, p := range idx.Packages {
+		if _, ok := inst[p.Name]; ok || filepath.Base(p.Name) != p.Name || p.Name == "" {
+			continue
+		}
+		st, err := os.Lstat(filepath.Join(installedDir(), p.Name+".json"))
+		if err == nil && st.Mode().IsRegular() && st.Size() == 0 {
+			inst[p.Name] = InstalledRecord{Name: p.Name, Version: "empty record"}
 		}
 	}
-	runLdconfig()
-	return nil
 }
 
 func cmdUpdate(args []string, autoYes bool) error {
@@ -1168,6 +1235,7 @@ func cmdUpdate(args []string, autoYes bool) error {
 		return err
 	}
 	inst := loadInstalled()
+	recoverEmptyRecords(idx, inst)
 	// Standalone installations on the live system have no package record.
 	if targetRoot == "/" {
 		if _, ok := inst["wcl-pkg"]; !ok {
@@ -1180,49 +1248,35 @@ func cmdUpdate(args []string, autoYes bool) error {
 		fmt.Println("No packages installed via wcl-pkg yet.")
 		return nil
 	}
-	var toUpdate []Package
-	var totalBytes int64
-	updateAll := len(args) == 0 || (len(args) == 1 && args[0] == "all")
-	wanted := make(map[string]bool)
-	for _, a := range args {
-		wanted[a] = true
-	}
-	for name, rec := range inst {
-		if !updateAll && !wanted[name] {
-			continue
-		}
-		p, ok := findPkg(idx, name)
-		if ok && p.Version != rec.Version {
-			toUpdate = append(toUpdate, p)
-			totalBytes += p.Size
-		}
+	toUpdate, err := updatePlan(idx, inst, args)
+	if err != nil {
+		return err
 	}
 	if len(toUpdate) == 0 {
 		fmt.Println("Everything is up to date.")
 		return nil
 	}
-	sort.Slice(toUpdate, func(i, j int) bool { return toUpdate[i].Name < toUpdate[j].Name })
+	var totalBytes int64
 	fmt.Println("Packages to update:")
 	for _, p := range toUpdate {
-		fmt.Printf("  %s (%s -> %s) [%s]\n", p.Name, inst[p.Name].Version, p.Version, formatSize(p.Size))
+		totalBytes += p.Size
+		from := "new dependency"
+		if old, ok := inst[p.Name]; ok {
+			from = old.Version
+		}
+		fmt.Printf("  %s (%s -> %s) [%s]\n", p.Name, from, p.Version, formatSize(p.Size))
 	}
 	fmt.Printf("Total download size: %s\n", formatSize(totalBytes))
 	if !autoYes && !confirmPrompt("You would update packages? [Y/n]: ", true) {
 		fmt.Println("Aborted.")
 		return nil
 	}
-	for _, p := range toUpdate {
-		if err := installPackage(p); err != nil {
-			return err
-		}
-	}
-	runLdconfig()
-	return nil
+	return installPlan(toUpdate)
 }
 
 func cmdRemove(names []string, autoYes bool) error {
 	if len(names) == 0 {
-		return errors.New("usage: wcl-pkg remove [-y] <pkg>...")
+		return errors.New("usage: wcl-pkg -r [-y] <pkg>...")
 	}
 	if os.Geteuid() != 0 {
 		return errors.New("root privileges required (run with sudo)")
@@ -1269,12 +1323,12 @@ Usage:
   wcl-pkg [--root <dir>] <command>
 
   sync                          Update local package index
-  list [--installed]            List available or installed packages
-  -S, search <query>            Search packages by name or description
-  info <pkg>                    Show package details
-  -R, install [-y] <pkg>...     Download, verify SHA256, and install packages
-  update [-y] [pkg...|all]      Update installed packages including wcl-pkg
-  remove [-y] <pkg>...          Remove installed package files
+  -l [--installed]              List available or installed packages
+  -s <query>                    Search packages by name or description
+  -i <pkg>                      Show package details
+  -a [-y] <pkg>...              Download, verify SHA256, and install packages
+  -au [-y] [pkg...|all]         Update packages and restore missing dependencies
+  -r [-y] <pkg>...              Remove installed package files
 `, version, getRepoURL())
 }
 
@@ -1321,26 +1375,26 @@ func main() {
 	switch cmd {
 	case "sync":
 		err = cmdSync()
-	case "list":
+	case "-l", "list":
 		installedOnly := len(args) > 0 && (args[0] == "--installed" || args[0] == "-i")
 		err = cmdList(installedOnly)
-	case "-S", "search":
+	case "-s", "search":
 		if len(args) < 1 {
-			err = errors.New("usage: wcl-pkg -S <query>")
+			err = errors.New("usage: wcl-pkg -s <query>")
 		} else {
 			err = cmdSearch(args[0])
 		}
-	case "info":
+	case "-i", "info":
 		if len(args) < 1 {
-			err = errors.New("usage: wcl-pkg info <pkg>")
+			err = errors.New("usage: wcl-pkg -i <pkg>")
 		} else {
 			err = cmdInfo(args[0])
 		}
-	case "-R", "install":
+	case "-a", "install":
 		err = cmdInstall(args, autoYes)
-	case "update":
+	case "-au", "update":
 		err = cmdUpdate(args, autoYes)
-	case "remove":
+	case "-r", "remove":
 		err = cmdRemove(args, autoYes)
 	case "-h", "--help", "help":
 		usage()
