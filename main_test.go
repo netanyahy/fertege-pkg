@@ -55,3 +55,74 @@ func TestEmptyRecord(t *testing.T) {
 		t.Fatal("record not saved")
 	}
 }
+
+func TestRemoveCleanup(t *testing.T) {
+	prev := targetRoot
+	defer func() { targetRoot = prev }()
+	targetRoot = t.TempDir()
+
+	if err := os.MkdirAll(installedDir(), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cacheDir(), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Create nested package files, a shared file, and a cached archive.
+	pkgDir := rootPath("/usr/share/demo/sub")
+	if err := os.MkdirAll(pkgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	pkgFile := filepath.Join(pkgDir, "file.txt")
+	sharedFile := rootPath("/usr/share/demo/shared.txt")
+	if err := os.WriteFile(pkgFile, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sharedFile, []byte("s"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cacheFile := filepath.Join(cacheDir(), "demo-1.0.txz")
+	if err := os.WriteFile(cacheFile, []byte("txz"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink mimicking a doinst.sh link
+	symPath := rootPath("/usr/share/demo/sub/file.link")
+	if err := os.Symlink("file.txt", symPath); err != nil {
+		t.Fatal(err)
+	}
+
+	recA := `{"name":"demo","version":"1.0","filename":"demo-1.0.txz","files":["/usr/share/demo/sub/file.txt","/usr/share/demo/sub/file.link","/usr/share/demo/shared.txt"]}`
+	recB := `{"name":"other","version":"1.0","files":["/usr/share/demo/shared.txt"]}`
+	if err := saveRecord(filepath.Join(installedDir(), "demo.json"), []byte(recA)); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveRecord(filepath.Join(installedDir(), "other.json"), []byte(recB)); err != nil {
+		t.Fatal(err)
+	}
+
+	inst := loadInstalled()
+	removed, prunedDirs, cacheRemoved, err := removePackageRecord("demo", inst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != 2 {
+		t.Fatalf("expected 2 removed files (skipping shared), got %d", removed)
+	}
+	if prunedDirs != 1 {
+		t.Fatalf("expected 1 pruned empty dir (/usr/share/demo/sub), got %d", prunedDirs)
+	}
+	if !cacheRemoved {
+		t.Fatal("expected cached archive to be removed")
+	}
+	if _, err := os.Lstat(pkgDir); !os.IsNotExist(err) {
+		t.Fatal("empty subdir should have been removed")
+	}
+	if _, err := os.Stat(sharedFile); err != nil {
+		t.Fatal("shared file owned by other package should remain")
+	}
+	if _, err := os.Stat(cacheFile); !os.IsNotExist(err) {
+		t.Fatal("cache file should have been removed")
+	}
+	if _, err := os.Stat(filepath.Join(installedDir(), "demo.json")); !os.IsNotExist(err) {
+		t.Fatal("installed record should have been removed")
+	}
+}

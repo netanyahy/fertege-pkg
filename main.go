@@ -30,7 +30,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.0.2"
+	version           = "1.0.3"
 )
 
 var (
@@ -463,7 +463,10 @@ func (m *meter) draw(done bool) {
 			tail += "  " + part
 		}
 	}
-	length := min(50, width-len(pct)-len(tail)-3)
+	length := width - len(pct) - len(tail) - 3
+	if length > 50 {
+		length = 50
+	}
 	line := pct
 	if length > 0 {
 		filled := int(float64(length) * fraction)
@@ -757,8 +760,20 @@ func installPackage(p Package) error {
 	}
 	// Run Slackware doinst.sh symlinks if present (only ln -sf lines for safety)
 	if hasDoinst {
-		if err := applySafeDoinst(txzPath); err != nil {
+		links, err := applySafeDoinst(txzPath)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: doinst symlinks for %s: %v\n", p.Name, err)
+		} else if len(links) > 0 {
+			seen := make(map[string]bool, len(installedFiles)+len(links))
+			for _, f := range installedFiles {
+				seen[f] = true
+			}
+			for _, l := range links {
+				if !seen[l] {
+					installedFiles = append(installedFiles, l)
+					seen[l] = true
+				}
+			}
 		}
 	}
 
@@ -941,21 +956,22 @@ func canonicalRelPath(p string, usrBin, usrSbin, usrLib, usrLib64 bool) string {
 
 // applySafeDoinst parses Slackware's install/doinst.sh symlink commands directly in Go
 // and skips any self-loops, usr-merge loops, protected paths, or dangling targets.
-func applySafeDoinst(txzPath string) error {
+// It returns the canonical absolute paths (e.g. "/usr/lib64/libfoo.so") of created symlinks.
+func applySafeDoinst(txzPath string) ([]string, error) {
 	xzCmd := exec.Command("xz", "-dc", txzPath)
 	tarCmd := exec.Command("tar", "-xOf", "-", "install/doinst.sh")
 	pipe, err := xzCmd.StdoutPipe()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	tarCmd.Stdin = pipe
 	if err := xzCmd.Start(); err != nil {
-		return nil
+		return nil, nil
 	}
 	out, err := tarCmd.Output()
 	_ = xzCmd.Wait()
 	if err != nil || len(out) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	usrBin := isSymlinkPath(rootPath("/bin"))
@@ -963,6 +979,7 @@ func applySafeDoinst(txzPath string) error {
 	usrLib := isSymlinkPath(rootPath("/lib"))
 	usrLib64 := isSymlinkPath(rootPath("/usr/lib64"))
 
+	var created []string
 	sc := bufio.NewScanner(strings.NewReader(string(out)))
 	for sc.Scan() {
 		ln := strings.TrimSpace(sc.Text())
@@ -1015,9 +1032,11 @@ func applySafeDoinst(txzPath string) error {
 
 		_ = os.MkdirAll(filepath.Dir(linkAbs), 0755)
 		_ = os.Remove(linkAbs)
-		_ = os.Symlink(linkTarget, linkAbs)
+		if err := os.Symlink(linkTarget, linkAbs); err == nil {
+			created = append(created, "/"+linkRel)
+		}
 	}
-	return nil
+	return created, nil
 }
 
 func ensureLib64InLdSoConf() {
@@ -1274,6 +1293,113 @@ func cmdUpdate(args []string, autoYes bool) error {
 	return installPlan(toUpdate)
 }
 
+var topLevelSystemDirs = map[string]bool{
+	"bin": true, "sbin": true, "lib": true, "lib64": true,
+	"usr": true, "etc": true, "var": true, "opt": true,
+	"boot": true, "dev": true, "proc": true, "sys": true,
+	"run": true, "tmp": true, "home": true, "root": true,
+	"mnt": true, "media": true, "srv": true,
+}
+
+func canPruneDir(pkgName, cleanAbs string) bool {
+	if cleanAbs == "/" || cleanAbs == "." || cleanAbs == "" {
+		return false
+	}
+	rel := strings.TrimPrefix(cleanAbs, "/")
+	if rel == "" || topLevelSystemDirs[rel] {
+		return false
+	}
+	if isProtected(pkgName, rel) {
+		return false
+	}
+	if isSymlinkPath(rootPath(cleanAbs)) {
+		return false
+	}
+	return true
+}
+
+func removeEmptyParentDirs(pkgName string, removedFiles []string) int {
+	dirs := make(map[string]bool)
+	for _, f := range removedFiles {
+		dir := filepath.Dir(filepath.Clean("/" + strings.TrimPrefix(f, "/")))
+		for canPruneDir(pkgName, dir) {
+			dirs[dir] = true
+			next := filepath.Dir(dir)
+			if next == dir {
+				break
+			}
+			dir = next
+		}
+	}
+	sorted := make([]string, 0, len(dirs))
+	for d := range dirs {
+		sorted = append(sorted, d)
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		return len(sorted[i]) > len(sorted[j])
+	})
+	pruned := 0
+	for _, d := range sorted {
+		if !canPruneDir(pkgName, d) {
+			continue
+		}
+		if err := os.Remove(rootPath(d)); err == nil {
+			pruned++
+		}
+	}
+	return pruned
+}
+
+func removePackageRecord(name string, inst map[string]InstalledRecord) (int, int, bool, error) {
+	recPath := filepath.Join(installedDir(), name+".json")
+	b, err := os.ReadFile(recPath)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("package %q is not installed via wcl-pkg", name)
+	}
+	var rec InstalledRecord
+	if err := json.Unmarshal(b, &rec); err != nil {
+		return 0, 0, false, err
+	}
+
+	// Build set of files still owned by other installed packages.
+	shared := make(map[string]bool)
+	for otherName, otherRec := range inst {
+		if otherName == name {
+			continue
+		}
+		for _, f := range otherRec.Files {
+			shared[filepath.Clean("/"+strings.TrimPrefix(f, "/"))] = true
+		}
+	}
+
+	var deletedFiles []string
+	removed := 0
+	for _, f := range rec.Files {
+		clean := filepath.Clean("/" + strings.TrimPrefix(f, "/"))
+		rel := strings.TrimPrefix(clean, "/")
+		if isProtected(name, rel) || shared[clean] {
+			continue
+		}
+		if err := os.Remove(rootPath(clean)); err == nil {
+			removed++
+			deletedFiles = append(deletedFiles, clean)
+		}
+	}
+	prunedDirs := removeEmptyParentDirs(name, deletedFiles)
+
+	cacheRemoved := false
+	if rec.Filename != "" {
+		cacheFile := filepath.Join(cacheDir(), filepath.Base(rec.Filename))
+		if err := os.Remove(cacheFile); err == nil {
+			cacheRemoved = true
+		}
+	}
+
+	_ = os.Remove(recPath)
+	delete(inst, name)
+	return removed, prunedDirs, cacheRemoved, nil
+}
+
 func cmdRemove(names []string, autoYes bool) error {
 	if len(names) == 0 {
 		return errors.New("usage: wcl-pkg -r [-y] <pkg>...")
@@ -1289,28 +1415,20 @@ func cmdRemove(names []string, autoYes bool) error {
 		fmt.Println("Aborted.")
 		return nil
 	}
+	inst := loadInstalled()
 	for _, name := range names {
-		recPath := filepath.Join(installedDir(), name+".json")
-		b, err := os.ReadFile(recPath)
+		removed, prunedDirs, cacheRemoved, err := removePackageRecord(name, inst)
 		if err != nil {
-			return fmt.Errorf("package %q is not installed via wcl-pkg", name)
-		}
-		var rec InstalledRecord
-		if err := json.Unmarshal(b, &rec); err != nil {
 			return err
 		}
-		removed := 0
-		for _, f := range rec.Files {
-			rel := strings.TrimPrefix(f, "/")
-			if isProtected(name, rel) {
-				continue
-			}
-			if err := os.Remove(rootPath(f)); err == nil {
-				removed++
-			}
+		extra := ""
+		if prunedDirs > 0 {
+			extra += fmt.Sprintf(", %d empty dirs removed", prunedDirs)
 		}
-		_ = os.Remove(recPath)
-		fmt.Printf("Removed %s (%d files deleted)\n", name, removed)
+		if cacheRemoved {
+			extra += ", cache cleared"
+		}
+		fmt.Printf("Removed %s (%d files deleted%s)\n", name, removed, extra)
 	}
 	runLdconfig()
 	return nil
