@@ -126,3 +126,38 @@ func TestRemoveCleanup(t *testing.T) {
 		t.Fatal("installed record should have been removed")
 	}
 }
+
+func TestResolveRemoveDeps(t *testing.T) {
+	idx := &RepoIndex{Packages: []Package{
+		{Name: "app", Version: "1", Deps: []string{"liba", "shared", "expl", "bash"}},
+		{Name: "liba", Version: "1", Deps: []string{"libb"}},
+		{Name: "libb", Version: "1"},
+		{Name: "shared", Version: "1"},
+		{Name: "expl", Version: "1"},
+		{Name: "bash", Version: "1"},
+		{Name: "other", Version: "1", Deps: []string{"shared"}},
+	}}
+	inst := map[string]InstalledRecord{
+		"app":    {Name: "app", Reason: "explicit"},
+		"liba":   {Name: "liba", Reason: "dep"},
+		"libb":   {Name: "libb", Reason: "dep"},
+		"shared": {Name: "shared", Reason: "dep"},
+		"expl":   {Name: "expl", Reason: "explicit"},
+		"bash":   {Name: "bash", Reason: "dep"},
+		"other":  {Name: "other", Reason: "explicit"},
+	}
+
+	plan, autoDeps := resolveRemoveDeps(idx, inst, []string{"app"})
+	want := []string{"app", "liba", "libb"}
+	if len(plan) != len(want) {
+		t.Fatalf("unexpected -rs plan: got %v, want %v", plan, want)
+	}
+	for i := range want {
+		if plan[i] != want[i] {
+			t.Fatalf("plan[%d]: got %q, want %q (full: %v)", i, plan[i], want[i], plan)
+		}
+	}
+	if autoDeps["app"] || !autoDeps["liba"] || !autoDeps["libb"] {
+		t.Fatalf("unexpected autoDeps map: %v", autoDeps)
+	}
+}

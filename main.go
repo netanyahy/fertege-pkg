@@ -30,7 +30,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.0.3"
+	version           = "1.0.4"
 )
 
 var (
@@ -109,6 +109,7 @@ type InstalledRecord struct {
 	Filename    string   `json:"filename"`
 	SHA256      string   `json:"sha256"`
 	InstalledAt string   `json:"installed_at"`
+	Reason      string   `json:"reason,omitempty"`
 	Files       []string `json:"files"`
 }
 
@@ -621,7 +622,7 @@ func isProtected(pkgName, relPath string) bool {
 	return false
 }
 
-func installPackage(p Package) error {
+func installPackage(p Package, reason string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("root privileges required (run with sudo)")
 	}
@@ -778,16 +779,25 @@ func installPackage(p Package) error {
 	}
 
 	sort.Strings(installedFiles)
+	recPath := filepath.Join(installedDir(), p.Name+".json")
+	if reason == "" {
+		if prevBytes, err := os.ReadFile(recPath); err == nil {
+			var prevRec InstalledRecord
+			if json.Unmarshal(prevBytes, &prevRec) == nil && prevRec.Reason != "" {
+				reason = prevRec.Reason
+			}
+		}
+	}
 	rec := InstalledRecord{
 		Name:        p.Name,
 		Version:     p.Version,
 		Filename:    p.Filename,
 		SHA256:      p.SHA256,
 		InstalledAt: time.Now().UTC().Format(time.RFC3339),
+		Reason:      reason,
 		Files:       installedFiles,
 	}
 	recBytes, _ := json.MarshalIndent(rec, "", "  ")
-	recPath := filepath.Join(installedDir(), p.Name+".json")
 	if err := saveRecord(recPath, recBytes); err != nil {
 		return err
 	}
@@ -1184,7 +1194,7 @@ func updatePlan(idx *RepoIndex, inst map[string]InstalledRecord, args []string) 
 	return resolveDeps(idx, inst, roots, false)
 }
 
-func installPlan(plan []Package) error {
+func installPlan(plan []Package, explicit map[string]bool) error {
 	if os.Geteuid() != 0 {
 		return errors.New("root privileges required (run with sudo)")
 	}
@@ -1195,7 +1205,15 @@ func installPlan(plan []Package) error {
 		}
 	}
 	for _, p := range plan {
-		if err := installPackage(p); err != nil {
+		reason := ""
+		if explicit != nil {
+			if explicit[p.Name] {
+				reason = "explicit"
+			} else {
+				reason = "dep"
+			}
+		}
+		if err := installPackage(p, reason); err != nil {
 			return err
 		}
 	}
@@ -1229,7 +1247,11 @@ func cmdInstall(names []string, autoYes bool) error {
 		fmt.Println("Aborted.")
 		return nil
 	}
-	return installPlan(pkgs)
+	explicit := make(map[string]bool, len(names))
+	for _, n := range names {
+		explicit[n] = true
+	}
+	return installPlan(pkgs, explicit)
 }
 
 // Only recover empty records for exact repository filenames.
@@ -1290,7 +1312,7 @@ func cmdUpdate(args []string, autoYes bool) error {
 		fmt.Println("Aborted.")
 		return nil
 	}
-	return installPlan(toUpdate)
+	return installPlan(toUpdate, nil)
 }
 
 var topLevelSystemDirs = map[string]bool{
@@ -1400,23 +1422,124 @@ func removePackageRecord(name string, inst map[string]InstalledRecord) (int, int
 	return removed, prunedDirs, cacheRemoved, nil
 }
 
-func cmdRemove(names []string, autoYes bool) error {
+// Essential system packages that -rs will never auto-remove as unused dependencies.
+var essentialPackages = map[string]bool{
+	"wcl-pkg": true, "wcl-kernel": true, "wcl-kernel-devel": true,
+	"aaa_base": true, "aaa_libraries": true, "aaa_terminfo": true,
+	"glibc": true, "glibc-solibs": true, "bash": true, "coreutils": true,
+	"tar": true, "xz": true, "gzip": true, "bzip2": true, "zstd": true,
+	"util-linux": true, "e2fsprogs": true, "xfsprogs": true, "eudev": true,
+	"sudo": true, "shadow": true, "openssl": true, "curl": true, "ca-certificates": true,
+	"gcc": true, "binutils": true, "zlib": true, "ncurses": true, "readline": true,
+	"grep": true, "sed": true, "gawk": true, "findutils": true, "diffutils": true,
+	"iproute2": true, "dhcpcd": true, "wpa_supplicant": true, "openssh": true,
+	"dbus": true, "elogind": true, "xorg-server": true, "my-dwm": true,
+}
+
+// resolveRemoveDeps computes the removal order for -rs: the requested packages plus
+// any installed dependencies that are no longer needed by any remaining installed package.
+func resolveRemoveDeps(idx *RepoIndex, inst map[string]InstalledRecord, names []string) ([]string, map[string]bool) {
+	toRemove := make(map[string]bool)
+	var order []string
+	autoDeps := make(map[string]bool)
+
+	for _, n := range names {
+		if !toRemove[n] {
+			toRemove[n] = true
+			order = append(order, n)
+		}
+	}
+	if idx == nil {
+		return order, autoDeps
+	}
+
+	pkgDeps := make(map[string][]string, len(idx.Packages))
+	for _, p := range idx.Packages {
+		pkgDeps[p.Name] = p.Deps
+	}
+
+	changed := true
+	for changed {
+		changed = false
+		needed := make(map[string]bool)
+		for name := range inst {
+			if toRemove[name] {
+				continue
+			}
+			for _, dep := range pkgDeps[name] {
+				needed[dep] = true
+			}
+		}
+
+		var candidates []string
+		seenCand := make(map[string]bool)
+		for name := range toRemove {
+			for _, dep := range pkgDeps[name] {
+				if seenCand[dep] || toRemove[dep] {
+					continue
+				}
+				seenCand[dep] = true
+				rec, ok := inst[dep]
+				if !ok {
+					continue
+				}
+				if essentialPackages[dep] || rec.Reason == "explicit" || needed[dep] {
+					continue
+				}
+				candidates = append(candidates, dep)
+			}
+		}
+		sort.Strings(candidates)
+		for _, dep := range candidates {
+			toRemove[dep] = true
+			autoDeps[dep] = true
+			order = append(order, dep)
+			changed = true
+		}
+	}
+	return order, autoDeps
+}
+
+func cmdRemove(names []string, autoYes bool, removeDeps bool) error {
 	if len(names) == 0 {
+		if removeDeps {
+			return errors.New("usage: wcl-pkg -rs [-y] <pkg>...")
+		}
 		return errors.New("usage: wcl-pkg -r [-y] <pkg>...")
 	}
 	if os.Geteuid() != 0 {
 		return errors.New("root privileges required (run with sudo)")
 	}
-	fmt.Println("Packages to remove:")
+	inst := loadInstalled()
 	for _, name := range names {
-		fmt.Printf("  %s\n", name)
+		if _, ok := inst[name]; !ok {
+			return fmt.Errorf("package %q is not installed via wcl-pkg", name)
+		}
+	}
+
+	plan := names
+	var autoDeps map[string]bool
+	if removeDeps {
+		idx, err := loadIndex()
+		if err != nil {
+			return err
+		}
+		plan, autoDeps = resolveRemoveDeps(idx, inst, names)
+	}
+
+	fmt.Println("Packages to remove:")
+	for _, name := range plan {
+		if autoDeps[name] {
+			fmt.Printf("  %s (unused dependency)\n", name)
+		} else {
+			fmt.Printf("  %s\n", name)
+		}
 	}
 	if !autoYes && !confirmPrompt("You would remove packages? [y/N]: ", false) {
 		fmt.Println("Aborted.")
 		return nil
 	}
-	inst := loadInstalled()
-	for _, name := range names {
+	for _, name := range plan {
 		removed, prunedDirs, cacheRemoved, err := removePackageRecord(name, inst)
 		if err != nil {
 			return err
@@ -1447,6 +1570,7 @@ Usage:
   -a [-y] <pkg>...              Download, verify SHA256, and install packages
   -au [-y] [pkg...|all]         Update packages and restore missing dependencies
   -r [-y] <pkg>...              Remove installed package files
+  -rs [-y] <pkg>...             Remove packages and their unused dependencies
 `, version, getRepoURL())
 }
 
@@ -1513,7 +1637,9 @@ func main() {
 	case "-au", "update":
 		err = cmdUpdate(args, autoYes)
 	case "-r", "remove":
-		err = cmdRemove(args, autoYes)
+		err = cmdRemove(args, autoYes, false)
+	case "-rs", "-Rs", "remove-deps":
+		err = cmdRemove(args, autoYes, true)
 	case "-h", "--help", "help":
 		usage()
 	case "-v", "--version", "version":
