@@ -993,7 +993,7 @@ func ensureSystemIntegrity() {
 				helper := "/usr/libexec/dbus-daemon-launch-helper"
 				if fi, err := os.Lstat(helper); err == nil && fi.Mode().IsRegular() {
 					_ = os.Chown(helper, 0, gid)
-					_ = os.Chmod(helper, 04750)
+					_ = os.Chmod(helper, os.ModeSetuid|0750)
 				}
 			}
 		}
