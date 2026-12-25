@@ -81,6 +81,8 @@ locale = ru_RU.UTF-8
 tty_keymap = ru
 editor = onvim
 shell = /bin/bash
+# Privilege escalation tool: sudo, doas, both, none
+su = sudo
 ntp = true
 ntp_servers = pool.ntp.org
 

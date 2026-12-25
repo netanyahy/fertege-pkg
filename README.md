@@ -5,7 +5,7 @@ Static Go package manager (`CGO_ENABLED=0`) for **White Cat Linux** backed by [h
 ## Build
 
 ```sh
-CGO_ENABLED=0 go build -ldflags="-s -w" -o wcl-pkg main.go
+CGO_ENABLED=0 go build -ldflags="-s -w" -o wcl-pkg .
 ```
 
 ## Usage
@@ -18,7 +18,19 @@ wcl-pkg -i <pkg>
 sudo wcl-pkg -a [-y] <pkg>...
 sudo wcl-pkg -au [-y] [pkg...|all]
 sudo wcl-pkg -r [-y] <pkg>...
+sudo wcl-pkg -rs [-y] <pkg>...
+wcl-pkg --config
+sudo wcl-pkg --init-config
+sudo wcl-pkg edit
+sudo wcl-pkg apply [--dry-run] [--no-pkg] [-y]
 ```
+
+## Global Configuration (`/etc/wcl.conf`)
+
+On the first root invocation, `wcl-pkg` automatically detects the current system
+and generates `/etc/wcl.conf` if it does not exist yet (see [wcl.conf.example](wcl.conf.example)).
+System settings (`hostname`, `timezone`, `locale`, `su = sudo|doas|both`, `wm = dwm|xfce|kde|gnome|...`,
+`zram`, `packages`, etc.) are applied live via `sudo wcl-pkg apply` or `sudo make-wcl apply`.
 
 Use `wcl-pkg -s lsd` to search and `sudo wcl-pkg -a lsd` to install.
 The named commands remain available for scripts.

@@ -34,7 +34,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.0.6"
+	version           = "1.0.7"
 )
 
 var (
@@ -1858,7 +1858,33 @@ Usage:
   -rs [-y] <pkg>...             Remove packages and their unused dependencies
   --config | config             Show active /etc/wcl.conf settings
   --init-config                 Auto-detect system and generate /etc/wcl.conf
+  edit                          Edit /etc/wcl.conf and apply changes (via make-wcl)
+  apply [--dry-run] [--no-pkg]  Apply /etc/wcl.conf system settings (via make-wcl)
 `, version, getRepoURL())
+}
+
+func runMakeWCLSubcommand(subcmd string, extraArgs []string) error {
+	if targetRoot == "/" && os.Geteuid() != 0 {
+		return errors.New("root privileges required (run with sudo)")
+	}
+	_ = ensureGlobalWCLConf(false)
+	bin, err := exec.LookPath("make-wcl")
+	if err != nil {
+		fmt.Println("make-wcl is not installed; installing it from repository...")
+		if instErr := cmdInstall([]string{"make-wcl"}, true); instErr != nil {
+			return fmt.Errorf("failed to install make-wcl: %w", instErr)
+		}
+		bin, err = exec.LookPath("make-wcl")
+		if err != nil {
+			bin = "/usr/bin/make-wcl"
+		}
+	}
+	cmdArgs := append([]string{subcmd}, extraArgs...)
+	c := exec.Command(bin, cmdArgs...)
+	c.Stdin = os.Stdin
+	c.Stdout = os.Stdout
+	c.Stderr = os.Stderr
+	return c.Run()
 }
 
 func parseGlobalFlags(raw []string) []string {
@@ -1949,6 +1975,8 @@ func main() {
 		} else {
 			err = ensureGlobalWCLConf(true)
 		}
+	case "edit", "apply":
+		err = runMakeWCLSubcommand(cmd, rest[1:])
 	case "-h", "--help", "help":
 		usage()
 	case "-v", "--version", "version":
