@@ -819,6 +819,7 @@ locale = %s
 tty_keymap = ru
 editor = %s
 shell = /bin/bash
+su = sudo
 ntp = true
 ntp_servers = pool.ntp.org
 packages =
