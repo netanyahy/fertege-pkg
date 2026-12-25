@@ -353,3 +353,33 @@ func TestAutoGenerateWCLConf(t *testing.T) {
 		t.Fatalf("auto-detected system settings wrong: %+v", cfg.Sections)
 	}
 }
+
+func TestSanitizeStagePermissionsAndTopEntries(t *testing.T) {
+	stage := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(stage, "usr/share/locale"), 0755)
+	_ = os.MkdirAll(filepath.Join(stage, "install"), 0755)
+	_ = os.WriteFile(filepath.Join(stage, "usr/share/locale/test.mo"), []byte("x"), 0644)
+	_ = os.WriteFile(filepath.Join(stage, "install/slack-desc"), []byte("desc"), 0644)
+	_ = os.Chmod(stage, 0700)
+	_ = os.Chmod(filepath.Join(stage, "usr"), 0700)
+	_ = os.Chmod(filepath.Join(stage, "usr/share/locale"), 0700)
+
+	sanitizeStagePermissions(stage)
+
+	for _, p := range []string{stage, filepath.Join(stage, "usr"), filepath.Join(stage, "usr/share/locale")} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0755 {
+			t.Fatalf("expected 0755 on %s, got %04o", p, fi.Mode().Perm())
+		}
+	}
+	items, err := collectStageTopEntries(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0] != "usr" {
+		t.Fatalf("expected [usr], got %v", items)
+	}
+}

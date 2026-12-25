@@ -20,8 +20,10 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,7 +34,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.0.5"
+	version           = "1.0.6"
 )
 
 var (
@@ -739,6 +741,7 @@ func installPackage(p Package, reason string, cfg *WCLConfig) error {
 	if err != nil {
 		return err
 	}
+	_ = os.Chmod(stageDir, 0755)
 	defer os.RemoveAll(stageDir)
 
 	xzCmd := exec.Command("xz", "-dc", txzPath)
@@ -827,6 +830,9 @@ func installPackage(p Package, reason string, cfg *WCLConfig) error {
 		_ = os.RemoveAll(filepath.Join(stageDir, strings.TrimSuffix(px, "/")))
 	}
 
+	// Ensure stage root and critical system directories never carry 0700 modes from badly packed archives.
+	sanitizeStagePermissions(stageDir)
+
 	if p.Name == "wcl-pkg" {
 		if len(installedFiles) != 1 || installedFiles[0] != "/usr/bin/wcl-pkg" {
 			return errors.New("unexpected wcl-pkg layout")
@@ -835,32 +841,39 @@ func installPackage(p Package, reason string, cfg *WCLConfig) error {
 			return err
 		}
 	} else {
-		// Copy staged tree onto targetRoot using tar pipe directly (no shell dependency)
-		tarSrc := exec.Command("tar", "-C", stageDir, "-cf", "-", ".")
-		tarDst := exec.Command("tar", "-C", targetRoot, "-xp", "--keep-directory-symlink", "--no-overwrite-dir", "-f", "-")
-		cPipe, err := tarSrc.StdoutPipe()
+		// Copy staged tree onto targetRoot without archiving "." so tar never touches targetRoot ("/") metadata.
+		topItems, err := collectStageTopEntries(stageDir)
 		if err != nil {
 			return err
 		}
-		tarDst.Stdin = cPipe
-		var srcErr, dstErr strings.Builder
-		tarSrc.Stderr = &srcErr
-		tarDst.Stderr = &dstErr
-		if err := tarSrc.Start(); err != nil {
-			return err
+		if len(topItems) > 0 {
+			tarArgs := append([]string{"-C", stageDir, "-cf", "-"}, topItems...)
+			tarSrc := exec.Command("tar", tarArgs...)
+			tarDst := exec.Command("tar", "-C", targetRoot, "-xp", "--keep-directory-symlink", "--no-overwrite-dir", "-f", "-")
+			cPipe, err := tarSrc.StdoutPipe()
+			if err != nil {
+				return err
+			}
+			tarDst.Stdin = cPipe
+			var srcErr, dstErr strings.Builder
+			tarSrc.Stderr = &srcErr
+			tarDst.Stderr = &dstErr
+			if err := tarSrc.Start(); err != nil {
+				return err
+			}
+			if err := tarDst.Start(); err != nil {
+				_ = tarSrc.Process.Kill()
+				return err
+			}
+			if err := tarSrc.Wait(); err != nil {
+				_ = tarDst.Wait()
+				return fmt.Errorf("tar src failed: %v\n%s", err, srcErr.String())
+			}
+			if err := tarDst.Wait(); err != nil {
+				return fmt.Errorf("install copy failed: %v\n%s", err, dstErr.String())
+			}
 		}
-		if err := tarDst.Start(); err != nil {
-			_ = tarSrc.Process.Kill()
-			return err
-		}
-		if err := tarSrc.Wait(); err != nil {
-			_ = tarDst.Wait()
-			return fmt.Errorf("tar src failed: %v\n%s", err, srcErr.String())
-		}
-		if err := tarDst.Wait(); err != nil {
-			return fmt.Errorf("install copy failed: %v\n%s", err, dstErr.String())
-		}
-
+		ensureSystemIntegrity()
 	}
 	// Run Slackware doinst.sh symlinks if present (only ln -sf lines for safety)
 	if hasDoinst && cfg.Pkg.RunDoinst {
@@ -920,6 +933,80 @@ func installPackage(p Package, reason string, cfg *WCLConfig) error {
 func isSymlinkPath(p string) bool {
 	fi, err := os.Lstat(p)
 	return err == nil && (fi.Mode()&os.ModeSymlink) != 0
+}
+
+var criticalSystemDirs = []string{
+	"usr", "usr/bin", "usr/sbin", "usr/lib", "usr/lib64", "usr/libexec",
+	"usr/share", "usr/share/locale", "usr/local", "usr/local/bin",
+	"etc", "var", "var/lib", "var/log", "opt", "lib", "lib64", "bin", "sbin",
+}
+
+func sanitizeStagePermissions(stageDir string) {
+	_ = os.Chmod(stageDir, 0755)
+	for _, rel := range criticalSystemDirs {
+		p := filepath.Join(stageDir, rel)
+		fi, err := os.Lstat(p)
+		if err != nil || !fi.IsDir() || (fi.Mode()&os.ModeSymlink) != 0 {
+			continue
+		}
+		if fi.Mode().Perm()&0555 != 0555 {
+			_ = os.Chmod(p, 0755)
+		}
+	}
+}
+
+func collectStageTopEntries(stageDir string) ([]string, error) {
+	entries, err := os.ReadDir(stageDir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		name := e.Name()
+		if name == "install" || name == "." || name == ".." {
+			continue
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func ensureSystemIntegrity() {
+	if fi, err := os.Lstat(targetRoot); err == nil && fi.IsDir() && (fi.Mode().Perm()&0555 != 0555) {
+		_ = os.Chmod(targetRoot, 0755)
+	}
+	for _, rel := range criticalSystemDirs {
+		p := rootPath("/" + rel)
+		fi, err := os.Lstat(p)
+		if err != nil || !fi.IsDir() || (fi.Mode()&os.ModeSymlink) != 0 {
+			continue
+		}
+		if fi.Mode().Perm()&0555 != 0555 {
+			_ = os.Chmod(p, 0755)
+		}
+	}
+	if targetRoot == "/" {
+		// Reconcile Slackware numeric GIDs (81=messagebus, 87=polkitd) with local WCL /etc/group.
+		if g, err := user.LookupGroup("messagebus"); err == nil {
+			if gid, err := strconv.Atoi(g.Gid); err == nil {
+				helper := "/usr/libexec/dbus-daemon-launch-helper"
+				if fi, err := os.Lstat(helper); err == nil && fi.Mode().IsRegular() {
+					_ = os.Chown(helper, 0, gid)
+					_ = os.Chmod(helper, 04750)
+				}
+			}
+		}
+		if g, err := user.LookupGroup("polkitd"); err == nil {
+			if gid, err := strconv.Atoi(g.Gid); err == nil {
+				rulesDir := "/etc/polkit-1/rules.d"
+				if fi, err := os.Lstat(rulesDir); err == nil && fi.IsDir() {
+					_ = os.Chown(rulesDir, 0, gid)
+					_ = os.Chmod(rulesDir, 0750)
+				}
+			}
+		}
+	}
 }
 
 func mergeStageDir(srcDir, dstDir string) {
