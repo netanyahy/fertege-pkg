@@ -34,7 +34,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.0.7"
+	version           = "1.0.8"
 )
 
 var (
@@ -701,6 +701,10 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func isKernelPackage(name string) bool {
+	return name == "wcl-kernel" || (strings.HasPrefix(name, "wcl-kernel-") && name != "wcl-kernel-devel")
+}
+
 func isProtected(pkgName, relPath string) bool {
 	rel := strings.TrimPrefix(filepath.Clean(relPath), "./")
 	rel = strings.TrimPrefix(rel, "/")
@@ -714,7 +718,7 @@ func isProtected(pkgName, relPath string) bool {
 		}
 	}
 	for _, px := range protectedPrefixes {
-		if pkgName == "wcl-kernel" && (px == "boot/" || px == "lib/modules/" || px == "usr/lib/modules/") {
+		if isKernelPackage(pkgName) && (px == "boot/" || px == "lib/modules/" || px == "usr/lib/modules/") {
 			continue
 		}
 		if strings.HasPrefix(rel, px) {
@@ -824,7 +828,7 @@ func installPackage(p Package, reason string, cfg *WCLConfig) error {
 
 	// Clean protected dirs in stageDir
 	for _, px := range protectedPrefixes {
-		if p.Name == "wcl-kernel" && (px == "boot/" || px == "lib/modules/" || px == "usr/lib/modules/") {
+		if isKernelPackage(p.Name) && (px == "boot/" || px == "lib/modules/" || px == "usr/lib/modules/") {
 			continue
 		}
 		_ = os.RemoveAll(filepath.Join(stageDir, strings.TrimSuffix(px, "/")))
