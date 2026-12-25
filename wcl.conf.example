@@ -1,0 +1,124 @@
+# ==============================================================================
+# White Cat Linux (WCL) - Global System & Package Manager Configuration
+# Path: /etc/wcl.conf
+# ==============================================================================
+
+[pkg]
+# Repository mirrors in priority order (URLs or IPs, comma-separated).
+# If a mirror fails, wcl-pkg automatically falls through to the next one.
+mirrors = https://pkg.ptzcats.ru, http://192.168.5.45
+
+# Direct fallback IP when DNS fails for a hostname mirror (empty = disabled).
+fallback_ip = 192.168.5.45
+
+# Allow plain HTTP downloads (needed for local IP mirrors).
+allow_insecure_http = true
+
+# Optional HTTP/HTTPS proxy (e.g. http://127.0.0.1:2080; empty = env default).
+proxy =
+
+# Network timeouts (seconds) and retry attempts per mirror.
+connect_timeout = 5
+timeout = 120
+retries = 2
+
+# Number of packages downloaded in parallel (1..16).
+parallel_downloads = 4
+
+# Verify SHA256 checksums of downloaded packages.
+verify_sha256 = true
+
+# Automatically refresh index.json when older than sync_ttl (seconds).
+auto_sync = false
+sync_ttl = 3600
+
+# Keep .txz archives in /var/cache/wcl-pkg after install (false = clean immediately).
+keep_cache = false
+cache_max_mb = 500
+
+# Extra repository (URL prepended before mirrors, or local directory with .txz files).
+custom_repo =
+
+# Skip [Y/n] confirmation prompts (same as passing -y).
+auto_confirm = false
+
+# Automatically remove unused dependencies on -r (same as -rs).
+clean_orphans = false
+
+# Packages skipped during bulk update (-au), comma-separated.
+ignore_pkg =
+
+# Extra protected packages that cannot be removed with -r / -rs.
+hold_pkg = wcl-pkg, wcl-kernel
+
+# Extra paths that packages will never overwrite.
+protected_paths = /etc/wcl.conf
+
+# File glob patterns to skip extracting (e.g. usr/share/doc/*, usr/share/man/*).
+no_extract =
+
+# Run install/doinst.sh symlinks and ldconfig after transactions.
+run_doinst = true
+run_ldconfig = true
+
+# Output formatting: color (auto | always | never), progress_style (bar | simple | quiet).
+color = auto
+progress_style = bar
+
+# Transaction log path (empty = disabled).
+log_file = /var/log/wcl-pkg.log
+
+# Hooks directory (executable scripts in hooks_dir/pre/ and hooks_dir/post/).
+hooks_dir = /etc/wcl-pkg.d/hooks
+
+
+[system]
+# General White Cat Linux settings
+hostname = wcl
+branch = stable
+timezone = Europe/Moscow
+locale = ru_RU.UTF-8
+tty_keymap = ru
+editor = onvim
+shell = /bin/bash
+ntp = true
+ntp_servers = pool.ntp.org
+
+
+[network]
+# Network defaults
+dns = 1.1.1.1, 8.8.8.8
+ipv6 = false
+wifi_backend = wpa_supplicant
+
+
+[desktop]
+# X11 / dwm / audio defaults
+wm = dwm
+compositor = picom
+xkb_layout = us,ru
+xkb_options = grp:alt_shift_toggle
+display_mode = 2560x1440
+refresh_rate = 180
+dpms = false
+key_repeat = 300 50
+wallpaper = /usr/share/backgrounds/default.png
+audio = pipewire
+gpu_driver = nvidia
+
+
+[kernel]
+# Kernel and memory tuning
+cmdline_extra = nvidia-drm.modeset=1
+swappiness = 10
+zram = false
+zram_size = 8G
+
+
+[build]
+# Package build / repository settings (wcl-update / SlackBuilds)
+repo_host = 192.168.5.45
+repo_dir = /opt/wcl-repo
+jobs = auto
+cflags = -O2 -march=native -pipe
+auto_index = true

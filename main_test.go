@@ -1,8 +1,11 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -159,5 +162,194 @@ func TestResolveRemoveDeps(t *testing.T) {
 	}
 	if autoDeps["app"] || !autoDeps["liba"] || !autoDeps["libb"] {
 		t.Fatalf("unexpected autoDeps map: %v", autoDeps)
+	}
+}
+
+func TestWCLConfigParsingAndFallback(t *testing.T) {
+	prevRoot := targetRoot
+	prevCustom := customConfigPath
+	defer func() {
+		targetRoot = prevRoot
+		customConfigPath = prevCustom
+	}()
+	targetRoot = t.TempDir()
+	customConfigPath = ""
+
+	etcDir := rootPath("/etc")
+	if err := os.MkdirAll(etcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Legacy /etc/wcl-pkg.conf fallback when /etc/wcl.conf does not exist
+	legacy := "repo=http://10.0.0.5\nfallback_ip=10.0.0.6\n"
+	if err := os.WriteFile(legacyConfigFile(), []byte(legacy), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadWCLConfig()
+	if cfg.SourcePath != legacyConfigFile() || cfg.Pkg.Mirrors[0] != "http://10.0.0.5" || cfg.Pkg.FallbackIP != "10.0.0.6" {
+		t.Fatalf("legacy config failed: %+v", cfg.Pkg)
+	}
+
+	// 2. Global /etc/wcl.conf overrides legacy and parses all sections + options
+	conf := `
+[system]
+hostname = wcl-box
+branch = testing # inline comment
+
+[pkg]
+mirrors = https://pkg.ptzcats.ru, 192.168.5.45
+fallback_ip = 192.168.5.45
+allow_insecure_http = true
+connect_timeout = 3
+timeout = 90
+retries = 1
+parallel_downloads = 6
+verify_sha256 = true
+auto_sync = true
+sync_ttl = 1800
+keep_cache = true
+cache_max_mb = 250
+auto_confirm = true
+clean_orphans = true
+ignore_pkg = kernel, nvidia
+hold_pkg = my-app, glibc
+protected_paths = /etc/custom.conf, /opt/keep
+no_extract = usr/share/doc/*, *.a
+run_doinst = false
+run_ldconfig = false
+color = never
+progress_style = simple
+log_file = /var/log/test-wcl.log
+
+[desktop]
+wm = dwm
+`
+	if err := os.WriteFile(globalConfigFile(), []byte(conf), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg = loadWCLConfig()
+	if cfg.SourcePath != globalConfigFile() {
+		t.Fatalf("expected global config, got %s", cfg.SourcePath)
+	}
+	if cfg.Sections["system"]["branch"] != "testing" || cfg.Sections["desktop"]["wm"] != "dwm" {
+		t.Fatalf("sections parsed wrong: %+v", cfg.Sections)
+	}
+	if len(cfg.Pkg.Mirrors) != 2 || cfg.Pkg.Mirrors[0] != "https://pkg.ptzcats.ru" || cfg.Pkg.Mirrors[1] != "http://192.168.5.45" {
+		t.Fatalf("mirrors parsed wrong: %v", cfg.Pkg.Mirrors)
+	}
+	if cfg.Pkg.ParallelDownloads != 6 || !cfg.Pkg.AutoSync || cfg.Pkg.SyncTTL != 1800 || !cfg.Pkg.KeepCache || cfg.Pkg.CacheMaxMB != 250 {
+		t.Fatalf("numeric/bool options wrong: %+v", cfg.Pkg)
+	}
+	if !cfg.Pkg.AutoConfirm || !cfg.Pkg.CleanOrphans || cfg.Pkg.RunDoinst || cfg.Pkg.RunLdconfig {
+		t.Fatalf("behavior options wrong: %+v", cfg.Pkg)
+	}
+	if !cfg.Pkg.IgnorePkg["kernel"] || !cfg.Pkg.IgnorePkg["nvidia"] || !cfg.Pkg.HoldPkg["my-app"] {
+		t.Fatalf("ignore/hold wrong: %+v %+v", cfg.Pkg.IgnorePkg, cfg.Pkg.HoldPkg)
+	}
+	if !isProtected("foo", "etc/wcl.conf") || !isProtected("foo", "etc/custom.conf") || !isProtected("foo", "opt/keep/sub") {
+		t.Fatal("protected_paths failed")
+	}
+	if !matchNoExtract("usr/share/doc/foo/README", cfg.Pkg.NoExtract) || !matchNoExtract("usr/lib/libfoo.a", cfg.Pkg.NoExtract) || matchNoExtract("usr/bin/foo", cfg.Pkg.NoExtract) {
+		t.Fatal("no_extract matching failed")
+	}
+
+	// 3. ignore_pkg skips ignored package in bulk updatePlan
+	idx := &RepoIndex{Packages: []Package{
+		{Name: "kernel", Version: "2"},
+		{Name: "app", Version: "2"},
+	}}
+	inst := map[string]InstalledRecord{
+		"kernel": {Name: "kernel", Version: "1"},
+		"app":    {Name: "app", Version: "1"},
+	}
+	plan, err := updatePlan(idx, inst, nil)
+	if err != nil || len(plan) != 1 || plan[0].Name != "app" {
+		t.Fatalf("ignore_pkg did not skip kernel: plan=%v err=%v", plan, err)
+	}
+
+	// 4. hold_pkg prevents orphan removal in resolveRemoveDeps
+	idx2 := &RepoIndex{Packages: []Package{
+		{Name: "top", Version: "1", Deps: []string{"my-app", "libx"}},
+		{Name: "my-app", Version: "1"},
+		{Name: "libx", Version: "1"},
+	}}
+	inst2 := map[string]InstalledRecord{
+		"top":    {Name: "top", Reason: "explicit"},
+		"my-app": {Name: "my-app", Reason: "dep"},
+		"libx":   {Name: "libx", Reason: "dep"},
+	}
+	rmPlan, _ := resolveRemoveDeps(idx2, inst2, []string{"top"})
+	if len(rmPlan) != 2 || rmPlan[0] != "top" || rmPlan[1] != "libx" {
+		t.Fatalf("hold_pkg did not protect my-app: %v", rmPlan)
+	}
+
+	// 5. appendLog writes to configured log_file
+	appendLog(cfg, "TEST", "hello wcl.conf")
+	logBytes, err := os.ReadFile(rootPath("/var/log/test-wcl.log"))
+	if err != nil || !strings.Contains(string(logBytes), "[TEST] hello wcl.conf") {
+		t.Fatalf("appendLog failed: %v %q", err, string(logBytes))
+	}
+}
+
+func TestMirrorFailover(t *testing.T) {
+	prevIdx := activeMirrorIdx
+	defer func() { activeMirrorIdx = prevIdx }()
+	activeMirrorIdx = -1
+
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "mirror down", http.StatusServiceUnavailable)
+	}))
+	defer bad.Close()
+
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer good.Close()
+
+	cfg := defaultWCLConfig()
+	cfg.Pkg.Mirrors = []string{bad.URL, good.URL}
+	cfg.Pkg.FallbackIP = ""
+	cfg.Pkg.Retries = 0
+
+	resp, used, err := httpGetFromMirrors(cfg, "index.json")
+	if err != nil {
+		t.Fatalf("failover failed: %v", err)
+	}
+	resp.Body.Close()
+	if !strings.HasPrefix(used, good.URL) || activeMirrorIdx != 1 {
+		t.Fatalf("expected failover to good mirror (%s), got %s (idx=%d)", good.URL, used, activeMirrorIdx)
+	}
+}
+
+func TestAutoGenerateWCLConf(t *testing.T) {
+	prevRoot := targetRoot
+	prevCustom := customConfigPath
+	defer func() {
+		targetRoot = prevRoot
+		customConfigPath = prevCustom
+	}()
+	targetRoot = t.TempDir()
+	customConfigPath = ""
+
+	_ = os.MkdirAll(rootPath("/etc"), 0755)
+	_ = os.MkdirAll(rootPath("/usr/bin"), 0755)
+	_ = os.WriteFile(rootPath("/etc/hostname"), []byte("friend-pc\n"), 0644)
+	_ = os.WriteFile(rootPath("/etc/wcl-pkg.conf"), []byte("repo=http://10.20.30.40\nfallback_ip=10.20.30.41\n"), 0644)
+	_ = os.WriteFile(rootPath("/usr/bin/startfluxbox"), []byte("#!/bin/sh\n"), 0755)
+	_ = os.WriteFile(rootPath("/usr/bin/pipewire"), []byte("#!/bin/sh\n"), 0755)
+
+	if err := ensureGlobalWCLConf(true); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadWCLConfig()
+	if cfg.SourcePath != globalConfigFile() {
+		t.Fatalf("expected generated /etc/wcl.conf, got %s", cfg.SourcePath)
+	}
+	if cfg.Pkg.Mirrors[0] != "http://10.20.30.40" || cfg.Pkg.FallbackIP != "10.20.30.41" {
+		t.Fatalf("legacy repo migration failed: %+v", cfg.Pkg)
+	}
+	if cfg.Sections["system"]["hostname"] != "friend-pc" || cfg.Sections["desktop"]["wm"] != "fluxbox" || cfg.Sections["desktop"]["audio"] != "pipewire" {
+		t.Fatalf("auto-detected system settings wrong: %+v", cfg.Sections)
 	}
 }

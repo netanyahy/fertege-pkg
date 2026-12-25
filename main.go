@@ -17,11 +17,13 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -30,13 +32,14 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.0.4"
+	version           = "1.0.5"
 )
 
 var (
 	targetRoot        = "/"
 	activeFallback    = false
 	fallbackHTTPPlain = false
+	netMu             sync.Mutex
 )
 
 func rootPath(abs string) string {
@@ -51,7 +54,6 @@ func stateDir() string     { return rootPath("/var/lib/wcl-pkg") }
 func installedDir() string { return rootPath("/var/lib/wcl-pkg/installed") }
 func cacheDir() string     { return rootPath("/var/cache/wcl-pkg") }
 func indexFile() string    { return rootPath("/var/lib/wcl-pkg/index.json") }
-func configFile() string   { return rootPath("/etc/wcl-pkg.conf") }
 
 // Protected paths that must never be overwritten on White Cat Linux (LFS)
 var protectedExact = map[string]bool{
@@ -66,6 +68,7 @@ var protectedExact = map[string]bool{
 	"etc/hosts":             true,
 	"etc/resolv.conf":       true,
 	"etc/inittab":           true,
+	"etc/wcl.conf":          true,
 	"etc/wcl-pkg.conf":      true,
 	"etc/sudoers":           true,
 	"etc/issue":             true,
@@ -113,54 +116,31 @@ type InstalledRecord struct {
 	Files       []string `json:"files"`
 }
 
-func getRepoURL() string {
-	if env := os.Getenv("WCL_PKG_REPO"); env != "" {
-		return strings.TrimRight(env, "/")
+func httpClient(cfg *WCLConfig) *http.Client {
+	if cfg == nil {
+		cfg = defaultWCLConfig()
 	}
-	if b, err := os.ReadFile(configFile()); err == nil {
-		sc := bufio.NewScanner(strings.NewReader(string(b)))
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			if strings.HasPrefix(line, "repo=") {
-				return strings.TrimRight(strings.TrimPrefix(line, "repo="), "/")
-			}
-		}
-	}
-	return defaultRepoURL
-}
-
-func getFallbackIP() string {
-	if env := os.Getenv("WCL_PKG_FALLBACK_IP"); env != "" {
-		return strings.TrimSpace(env)
-	}
-	if b, err := os.ReadFile(configFile()); err == nil {
-		sc := bufio.NewScanner(strings.NewReader(string(b)))
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if strings.HasPrefix(line, "fallback_ip=") {
-				return strings.TrimSpace(strings.TrimPrefix(line, "fallback_ip="))
-			}
-		}
-	}
-	return defaultFallbackIP
-}
-
-func httpClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	connTO := time.Duration(cfg.Pkg.ConnectTimeout) * time.Second
+	totalTO := time.Duration(cfg.Pkg.Timeout) * time.Second
+	dialer := &net.Dialer{Timeout: connTO, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
+		Proxy:                 parseProxyURL(cfg),
 		DialContext:           dialer.DialContext,
-		TLSHandshakeTimeout:   5 * time.Second,
+		TLSHandshakeTimeout:   connTO,
 		ResponseHeaderTimeout: 15 * time.Second,
 	}
-	return &http.Client{Transport: tr, Timeout: 120 * time.Second}
+	return &http.Client{Transport: tr, Timeout: totalTO}
 }
 
-func fallbackHTTPSClient(ip, serverName string) *http.Client {
-	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+func fallbackHTTPSClient(cfg *WCLConfig, ip, serverName string) *http.Client {
+	if cfg == nil {
+		cfg = defaultWCLConfig()
+	}
+	connTO := time.Duration(cfg.Pkg.ConnectTimeout) * time.Second
+	totalTO := time.Duration(cfg.Pkg.Timeout) * time.Second
+	dialer := &net.Dialer{Timeout: connTO, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
+		Proxy: parseProxyURL(cfg),
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			_, port, err := net.SplitHostPort(addr)
 			if err != nil || port == "" {
@@ -169,73 +149,157 @@ func fallbackHTTPSClient(ip, serverName string) *http.Client {
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
 		},
 		TLSClientConfig:       &tls.Config{ServerName: serverName},
-		TLSHandshakeTimeout:   5 * time.Second,
+		TLSHandshakeTimeout:   connTO,
 		ResponseHeaderTimeout: 15 * time.Second,
 	}
-	return &http.Client{Transport: tr, Timeout: 120 * time.Second}
+	return &http.Client{Transport: tr, Timeout: totalTO}
 }
 
-func httpGetWithFallback(rawURL string) (*http.Response, error) {
-	fbIP := getFallbackIP()
+func httpGetSingleURL(cfg *WCLConfig, rawURL string) (*http.Response, error) {
+	if cfg == nil {
+		cfg = loadWCLConfig()
+	}
+	u, parseErr := url.Parse(rawURL)
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	if u.Scheme == "http" && !cfg.Pkg.AllowInsecureHTTP {
+		return nil, fmt.Errorf("insecure HTTP blocked by allow_insecure_http=false: %s", rawURL)
+	}
+	hostName := u.Hostname()
+	fbIP := cfg.Pkg.FallbackIP
+	isDomain := hostName != "" && net.ParseIP(hostName) == nil
+
 	doPlainHTTP := func() (*http.Response, error) {
-		httpURL := strings.Replace(rawURL, "https://", "http://", 1)
-		// Replace host with IP and preserve Host header
-		rest := strings.TrimPrefix(httpURL, "http://")
-		slash := strings.IndexByte(rest, '/')
-		host := rest
-		path := "/"
-		if slash >= 0 {
-			host = rest[:slash]
-			path = rest[slash:]
+		if !cfg.Pkg.AllowInsecureHTTP {
+			return nil, fmt.Errorf("plain HTTP fallback blocked by allow_insecure_http=false")
+		}
+		path := u.RequestURI()
+		if path == "" {
+			path = "/"
 		}
 		req, err := http.NewRequest("GET", "http://"+fbIP+path, nil)
 		if err != nil {
 			return nil, err
 		}
-		req.Host = host
-		return httpClient().Do(req)
+		req.Host = u.Host
+		return httpClient(cfg).Do(req)
 	}
 
-	if activeFallback && fbIP != "" {
-		if fallbackHTTPPlain {
+	netMu.Lock()
+	useFB := activeFallback
+	usePlain := fallbackHTTPPlain
+	netMu.Unlock()
+
+	if useFB && fbIP != "" && isDomain {
+		if usePlain {
 			return doPlainHTTP()
 		}
-		return fallbackHTTPSClient(fbIP, "pkg.ptzcats.ru").Get(rawURL)
+		return fallbackHTTPSClient(cfg, fbIP, hostName).Get(rawURL)
 	}
 
-	resp, err := httpClient().Get(rawURL)
-	if err == nil && resp.StatusCode < 500 {
-		return resp, nil
+	var lastErr error
+	attempts := cfg.Pkg.Retries + 1
+	if attempts < 1 {
+		attempts = 1
 	}
-	if resp != nil {
-		resp.Body.Close()
+	for attempt := 0; attempt < attempts; attempt++ {
+		resp, err := httpClient(cfg).Get(rawURL)
+		if err == nil && resp.StatusCode < 500 {
+			return resp, nil
+		}
+		if resp != nil {
+			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
+			resp.Body.Close()
+		} else {
+			lastErr = err
+		}
+		if attempt+1 < attempts {
+			time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+		}
 	}
 
-	if fbIP == "" || !strings.Contains(rawURL, "pkg.ptzcats.ru") {
-		if err != nil {
-			return nil, err
+	if fbIP == "" || !isDomain {
+		if lastErr != nil {
+			return nil, lastErr
 		}
 		return nil, fmt.Errorf("request to %s failed", rawURL)
 	}
 
-	fmt.Fprintf(os.Stderr, "Warning: cannot connect to pkg.ptzcats.ru, falling back to direct IP %s...\n", fbIP)
-	if resp2, err2 := fallbackHTTPSClient(fbIP, "pkg.ptzcats.ru").Get(rawURL); err2 == nil && resp2.StatusCode < 500 {
-		activeFallback = true
-		return resp2, nil
-	} else if resp2 != nil {
-		resp2.Body.Close()
+	fmt.Fprintf(os.Stderr, "Warning: cannot connect to %s, falling back to direct IP %s...\n", hostName, fbIP)
+	if u.Scheme == "https" {
+		if resp2, err2 := fallbackHTTPSClient(cfg, fbIP, hostName).Get(rawURL); err2 == nil && resp2.StatusCode < 500 {
+			netMu.Lock()
+			activeFallback = true
+			netMu.Unlock()
+			return resp2, nil
+		} else if resp2 != nil {
+			resp2.Body.Close()
+		}
 	}
 
-	if resp3, err3 := doPlainHTTP(); err3 == nil {
-		activeFallback = true
-		fallbackHTTPPlain = true
-		return resp3, nil
-	} else {
-		if err != nil {
-			return nil, fmt.Errorf("domain failed (%v) and fallback IP %s failed (%v)", err, fbIP, err3)
+	if cfg.Pkg.AllowInsecureHTTP {
+		if resp3, err3 := doPlainHTTP(); err3 == nil && resp3.StatusCode < 500 {
+			netMu.Lock()
+			activeFallback = true
+			fallbackHTTPPlain = true
+			netMu.Unlock()
+			return resp3, nil
+		} else {
+			if resp3 != nil {
+				resp3.Body.Close()
+			}
+			if lastErr != nil {
+				return nil, fmt.Errorf("domain failed (%v) and fallback IP %s failed (%v)", lastErr, fbIP, err3)
+			}
+			return nil, err3
 		}
-		return nil, err3
 	}
+	return nil, lastErr
+}
+
+func httpGetFromMirrors(cfg *WCLConfig, relPath string) (*http.Response, string, error) {
+	if cfg == nil {
+		cfg = loadWCLConfig()
+	}
+	mirrors := getEffectiveMirrors(cfg)
+	rel := strings.TrimLeft(relPath, "/")
+
+	// Build mirror try order starting with activeMirrorIdx if known.
+	order := make([]int, 0, len(mirrors))
+	netMu.Lock()
+	cur := activeMirrorIdx
+	netMu.Unlock()
+	if cur >= 0 && cur < len(mirrors) {
+		order = append(order, cur)
+	}
+	for i := range mirrors {
+		if i != cur {
+			order = append(order, i)
+		}
+	}
+
+	var errs []string
+	for _, idx := range order {
+		rawURL := strings.TrimRight(mirrors[idx], "/") + "/" + rel
+		resp, err := httpGetSingleURL(cfg, rawURL)
+		if err == nil && resp.StatusCode == http.StatusOK {
+			netMu.Lock()
+			activeMirrorIdx = idx
+			netMu.Unlock()
+			return resp, rawURL, nil
+		}
+		if resp != nil {
+			errs = append(errs, fmt.Sprintf("%s -> HTTP %d", mirrors[idx], resp.StatusCode))
+			resp.Body.Close()
+		} else if err != nil {
+			errs = append(errs, fmt.Sprintf("%s -> %v", mirrors[idx], err))
+		}
+		if len(order) > 1 {
+			fmt.Fprintf(os.Stderr, "Mirror %s failed, trying next mirror...\n", mirrors[idx])
+		}
+	}
+	return nil, "", fmt.Errorf("all mirrors failed for %s: %s", rel, strings.Join(errs, "; "))
 }
 
 func ensureDirs() error {
@@ -248,21 +312,18 @@ func ensureDirs() error {
 }
 
 func cmdSync() error {
+	cfg := loadWCLConfig()
 	if err := ensureDirs(); err != nil {
 		return err
 	}
-	url := getRepoURL() + "/index.json"
-	fmt.Printf("Syncing index from %s...\n", url)
-	resp, err := httpGetWithFallback(url)
+	fmt.Printf("Syncing index from %s/index.json...\n", getRepoURL())
+	resp, usedURL, err := httpGetFromMirrors(cfg, "index.json")
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
-	}
 	var buf bytes.Buffer
-	if err := copyDownload(&buf, resp, resp.ContentLength); err != nil {
+	if err := copyDownload(&buf, resp, resp.ContentLength, cfg, false); err != nil {
 		return err
 	}
 	data := buf.Bytes()
@@ -278,23 +339,34 @@ func cmdSync() error {
 		return err
 	}
 	fmt.Printf("Synced %d packages (updated %s).\n", idx.Count, idx.UpdatedAt)
+	appendLog(cfg, "SYNC", fmt.Sprintf("%d packages from %s", idx.Count, usedURL))
 	return nil
 }
 
 func loadIndex() (*RepoIndex, error) {
-	data, err := os.ReadFile(indexFile())
+	cfg := loadWCLConfig()
+	needSync := false
+	st, err := os.Stat(indexFile())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			if err := cmdSync(); err != nil {
-				return nil, err
-			}
-			data, err = os.ReadFile(indexFile())
-			if err != nil {
-				return nil, err
-			}
+			needSync = true
 		} else {
 			return nil, err
 		}
+	} else if cfg.Pkg.AutoSync && cfg.Pkg.SyncTTL > 0 && time.Since(st.ModTime()) > time.Duration(cfg.Pkg.SyncTTL)*time.Second {
+		needSync = true
+	}
+	if needSync {
+		if err := cmdSync(); err != nil {
+			if st == nil {
+				return nil, err
+			}
+			fmt.Fprintf(os.Stderr, "warning: auto_sync failed (%v), using cached index\n", err)
+		}
+	}
+	data, err := os.ReadFile(indexFile())
+	if err != nil {
+		return nil, err
 	}
 	var idx RepoIndex
 	if err := json.Unmarshal(data, &idx); err != nil {
@@ -489,11 +561,15 @@ func (m *meter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func copyDownload(dst io.Writer, resp *http.Response, total int64) error {
+func copyDownload(dst io.Writer, resp *http.Response, total int64, cfg *WCLConfig, quiet bool) error {
 	if total <= 0 {
 		total = resp.ContentLength
 	}
-	if columns() == 0 {
+	style := "bar"
+	if cfg != nil && cfg.Pkg.ProgressStyle != "" {
+		style = cfg.Pkg.ProgressStyle
+	}
+	if quiet || style == "quiet" || style == "simple" || columns() == 0 {
 		_, err := io.Copy(dst, resp.Body)
 		return err
 	}
@@ -545,33 +621,49 @@ func replaceManager(src string) error {
 	return os.Rename(out.Name(), dest)
 }
 
-func downloadAndVerify(p Package) (string, error) {
+func downloadAndVerify(p Package, cfg *WCLConfig, quiet bool) (string, error) {
+	if cfg == nil {
+		cfg = loadWCLConfig()
+	}
 	if err := ensureDirs(); err != nil {
 		return "", err
 	}
+	// Check local custom_repo directory if configured.
+	if cr := cfg.Pkg.CustomRepo; cr != "" && !strings.HasPrefix(cr, "http://") && !strings.HasPrefix(cr, "https://") {
+		localPath := filepath.Join(cr, p.Filename)
+		if st, err := os.Stat(localPath); err == nil && st.Mode().IsRegular() {
+			if !cfg.Pkg.VerifySHA256 || p.SHA256 == "" {
+				return localPath, nil
+			}
+			if sum, err := fileSHA256(localPath); err == nil && sum == p.SHA256 {
+				return localPath, nil
+			}
+		}
+	}
 	dest := filepath.Join(cacheDir(), p.Filename)
 	if st, err := os.Stat(dest); err == nil && st.Size() == p.Size {
+		if !cfg.Pkg.VerifySHA256 || p.SHA256 == "" {
+			return dest, nil
+		}
 		if sum, err := fileSHA256(dest); err == nil && sum == p.SHA256 {
 			return dest, nil
 		}
 	}
-	url := getRepoURL() + "/" + strings.TrimLeft(p.URL, "/")
-	fmt.Printf("Downloading %s (%s)...\n", p.Filename, formatSize(p.Size))
-	resp, err := httpGetWithFallback(url)
+	if !quiet && cfg.Pkg.ProgressStyle != "quiet" {
+		fmt.Printf("Downloading %s (%s)...\n", p.Filename, formatSize(p.Size))
+	}
+	resp, _, err := httpGetFromMirrors(cfg, strings.TrimLeft(p.URL, "/"))
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, url)
-	}
 	tmp := dest + ".part"
 	f, err := os.Create(tmp)
 	if err != nil {
 		return "", err
 	}
 	h := sha256.New()
-	copyErr := copyDownload(io.MultiWriter(f, h), resp, p.Size)
+	copyErr := copyDownload(io.MultiWriter(f, h), resp, p.Size, cfg, quiet)
 	closeErr := f.Close()
 	if copyErr != nil {
 		os.Remove(tmp)
@@ -581,10 +673,12 @@ func downloadAndVerify(p Package) (string, error) {
 		os.Remove(tmp)
 		return "", closeErr
 	}
-	got := hex.EncodeToString(h.Sum(nil))
-	if got != p.SHA256 {
-		os.Remove(tmp)
-		return "", fmt.Errorf("sha256 mismatch for %s: got %s, want %s", p.Filename, got, p.SHA256)
+	if cfg.Pkg.VerifySHA256 && p.SHA256 != "" {
+		got := hex.EncodeToString(h.Sum(nil))
+		if got != p.SHA256 {
+			os.Remove(tmp)
+			return "", fmt.Errorf("sha256 mismatch for %s: got %s, want %s", p.Filename, got, p.SHA256)
+		}
 	}
 	if err := os.Rename(tmp, dest); err != nil {
 		return "", err
@@ -611,6 +705,12 @@ func isProtected(pkgName, relPath string) bool {
 	if protectedExact[rel] {
 		return true
 	}
+	cfg := loadWCLConfig()
+	for _, pp := range cfg.Pkg.ProtectedPaths {
+		if rel == pp || strings.HasPrefix(rel, pp+"/") {
+			return true
+		}
+	}
 	for _, px := range protectedPrefixes {
 		if pkgName == "wcl-kernel" && (px == "boot/" || px == "lib/modules/" || px == "usr/lib/modules/") {
 			continue
@@ -622,11 +722,14 @@ func isProtected(pkgName, relPath string) bool {
 	return false
 }
 
-func installPackage(p Package, reason string) error {
+func installPackage(p Package, reason string, cfg *WCLConfig) error {
+	if cfg == nil {
+		cfg = loadWCLConfig()
+	}
 	if os.Geteuid() != 0 {
 		return errors.New("root privileges required (run with sudo)")
 	}
-	txzPath, err := downloadAndVerify(p)
+	txzPath, err := downloadAndVerify(p, cfg, false)
 	if err != nil {
 		return err
 	}
@@ -684,7 +787,7 @@ func installPackage(p Package, reason string) error {
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
-		if isProtected(p.Name, relSlash) {
+		if isProtected(p.Name, relSlash) || (!info.IsDir() && matchNoExtract(relSlash, cfg.Pkg.NoExtract)) {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -760,7 +863,7 @@ func installPackage(p Package, reason string) error {
 
 	}
 	// Run Slackware doinst.sh symlinks if present (only ln -sf lines for safety)
-	if hasDoinst {
+	if hasDoinst && cfg.Pkg.RunDoinst {
 		links, err := applySafeDoinst(txzPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: doinst symlinks for %s: %v\n", p.Name, err)
@@ -801,7 +904,16 @@ func installPackage(p Package, reason string) error {
 	if err := saveRecord(recPath, recBytes); err != nil {
 		return err
 	}
+	// Cache policy: clean downloaded archive if keep_cache=false, or enforce cache_max_mb if keep_cache=true.
+	if strings.HasPrefix(txzPath, cacheDir()+string(os.PathSeparator)) {
+		if !cfg.Pkg.KeepCache {
+			_ = os.Remove(txzPath)
+		} else if cfg.Pkg.CacheMaxMB > 0 {
+			pruneCacheByMaxMB(cfg.Pkg.CacheMaxMB)
+		}
+	}
 	fmt.Printf("Installed %s (%s) [%d files]\n", p.Name, p.Version, len(installedFiles))
+	appendLog(cfg, "INSTALL", fmt.Sprintf("%s %s (%d files)", p.Name, p.Version, len(installedFiles)))
 	return nil
 }
 
@@ -1175,10 +1287,15 @@ func resolveDeps(idx *RepoIndex, inst map[string]InstalledRecord, names []string
 }
 
 func updatePlan(idx *RepoIndex, inst map[string]InstalledRecord, args []string) ([]Package, error) {
+	cfg := loadWCLConfig()
 	roots := append([]string(nil), args...)
 	if len(args) == 0 || (len(args) == 1 && args[0] == "all") {
 		roots = nil
 		for name := range inst {
+			if cfg.Pkg.IgnorePkg[name] {
+				fmt.Printf("Skipping ignored package: %s\n", name)
+				continue
+			}
 			if _, ok := findPkg(idx, name); ok {
 				roots = append(roots, name)
 			}
@@ -1194,16 +1311,79 @@ func updatePlan(idx *RepoIndex, inst map[string]InstalledRecord, args []string) 
 	return resolveDeps(idx, inst, roots, false)
 }
 
+func downloadPlan(plan []Package, cfg *WCLConfig) error {
+	workers := cfg.Pkg.ParallelDownloads
+	if workers < 1 {
+		workers = 1
+	}
+	if workers == 1 || len(plan) <= 1 {
+		for _, p := range plan {
+			if _, err := downloadAndVerify(p, cfg, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if workers > len(plan) {
+		workers = len(plan)
+	}
+	if cfg.Pkg.ProgressStyle != "quiet" {
+		fmt.Printf("Downloading %d packages (%d parallel)...\n", len(plan), workers)
+	}
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstErr error
+	for _, pkg := range plan {
+		p := pkg
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			errMu.Lock()
+			failed := firstErr != nil
+			errMu.Unlock()
+			if failed {
+				return
+			}
+			if _, err := downloadAndVerify(p, cfg, true); err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+				return
+			}
+			if cfg.Pkg.ProgressStyle != "quiet" {
+				errMu.Lock()
+				fmt.Printf("  Downloaded %s (%s)\n", p.Filename, formatSize(p.Size))
+				errMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
+}
+
 func installPlan(plan []Package, explicit map[string]bool) error {
 	if os.Geteuid() != 0 {
 		return errors.New("root privileges required (run with sudo)")
 	}
+	cfg := loadWCLConfig()
 	// Fail on a missing archive or checksum mismatch before replacing files.
-	for _, p := range plan {
-		if _, err := downloadAndVerify(p); err != nil {
-			return err
-		}
+	if err := downloadPlan(plan, cfg); err != nil {
+		return err
 	}
+	pkgNames := make([]string, 0, len(plan))
+	for _, p := range plan {
+		pkgNames = append(pkgNames, p.Name)
+	}
+	action := "update"
+	if explicit != nil {
+		action = "install"
+	}
+	runHooks(cfg, "pre", action, pkgNames)
 	for _, p := range plan {
 		reason := ""
 		if explicit != nil {
@@ -1213,11 +1393,14 @@ func installPlan(plan []Package, explicit map[string]bool) error {
 				reason = "dep"
 			}
 		}
-		if err := installPackage(p, reason); err != nil {
+		if err := installPackage(p, reason, cfg); err != nil {
 			return err
 		}
 	}
-	runLdconfig()
+	if cfg.Pkg.RunLdconfig {
+		runLdconfig()
+	}
+	runHooks(cfg, "post", action, pkgNames)
 	return nil
 }
 
@@ -1225,6 +1408,7 @@ func cmdInstall(names []string, autoYes bool) error {
 	if len(names) == 0 {
 		return errors.New("usage: wcl-pkg -a [-y] <pkg>...")
 	}
+	cfg := loadWCLConfig()
 	idx, err := loadIndex()
 	if err != nil {
 		return err
@@ -1243,7 +1427,7 @@ func cmdInstall(names []string, autoYes bool) error {
 		fmt.Printf("  %s (%s) [%s]\n", p.Name, p.Version, formatSize(p.Size))
 	}
 	fmt.Printf("Total download size: %s\n", formatSize(totalBytes))
-	if !autoYes && !confirmPrompt("You would install packages? [Y/n]: ", true) {
+	if !autoYes && !cfg.Pkg.AutoConfirm && !confirmPrompt("You would install packages? [Y/n]: ", true) {
 		fmt.Println("Aborted.")
 		return nil
 	}
@@ -1308,7 +1492,8 @@ func cmdUpdate(args []string, autoYes bool) error {
 		fmt.Printf("  %s (%s -> %s) [%s]\n", p.Name, from, p.Version, formatSize(p.Size))
 	}
 	fmt.Printf("Total download size: %s\n", formatSize(totalBytes))
-	if !autoYes && !confirmPrompt("You would update packages? [Y/n]: ", true) {
+	cfg := loadWCLConfig()
+	if !autoYes && !cfg.Pkg.AutoConfirm && !confirmPrompt("You would update packages? [Y/n]: ", true) {
 		fmt.Println("Aborted.")
 		return nil
 	}
@@ -1452,6 +1637,7 @@ func resolveRemoveDeps(idx *RepoIndex, inst map[string]InstalledRecord, names []
 	if idx == nil {
 		return order, autoDeps
 	}
+	cfgHoldPkg := loadWCLConfig().Pkg.HoldPkg
 
 	pkgDeps := make(map[string][]string, len(idx.Packages))
 	for _, p := range idx.Packages {
@@ -1483,7 +1669,7 @@ func resolveRemoveDeps(idx *RepoIndex, inst map[string]InstalledRecord, names []
 				if !ok {
 					continue
 				}
-				if essentialPackages[dep] || rec.Reason == "explicit" || needed[dep] {
+				if essentialPackages[dep] || cfgHoldPkg[dep] || rec.Reason == "explicit" || needed[dep] {
 					continue
 				}
 				candidates = append(candidates, dep)
@@ -1510,10 +1696,17 @@ func cmdRemove(names []string, autoYes bool, removeDeps bool) error {
 	if os.Geteuid() != 0 {
 		return errors.New("root privileges required (run with sudo)")
 	}
+	cfg := loadWCLConfig()
+	if cfg.Pkg.CleanOrphans {
+		removeDeps = true
+	}
 	inst := loadInstalled()
 	for _, name := range names {
 		if _, ok := inst[name]; !ok {
 			return fmt.Errorf("package %q is not installed via wcl-pkg", name)
+		}
+		if cfg.Pkg.HoldPkg[name] {
+			return fmt.Errorf("package %q is protected by hold_pkg in /etc/wcl.conf", name)
 		}
 	}
 
@@ -1535,10 +1728,11 @@ func cmdRemove(names []string, autoYes bool, removeDeps bool) error {
 			fmt.Printf("  %s\n", name)
 		}
 	}
-	if !autoYes && !confirmPrompt("You would remove packages? [y/N]: ", false) {
+	if !autoYes && !cfg.Pkg.AutoConfirm && !confirmPrompt("You would remove packages? [y/N]: ", false) {
 		fmt.Println("Aborted.")
 		return nil
 	}
+	runHooks(cfg, "pre", "remove", plan)
 	for _, name := range plan {
 		removed, prunedDirs, cacheRemoved, err := removePackageRecord(name, inst)
 		if err != nil {
@@ -1552,8 +1746,12 @@ func cmdRemove(names []string, autoYes bool, removeDeps bool) error {
 			extra += ", cache cleared"
 		}
 		fmt.Printf("Removed %s (%d files deleted%s)\n", name, removed, extra)
+		appendLog(cfg, "REMOVE", fmt.Sprintf("%s (%d files deleted)", name, removed))
 	}
-	runLdconfig()
+	if cfg.Pkg.RunLdconfig {
+		runLdconfig()
+	}
+	runHooks(cfg, "post", "remove", plan)
 	return nil
 }
 
@@ -1561,7 +1759,7 @@ func usage() {
 	fmt.Printf(`wcl-pkg %s - White Cat Linux package manager (repo: %s)
 
 Usage:
-  wcl-pkg [--root <dir>] <command>
+  wcl-pkg [--root <dir>] [--config-file <path>] <command>
 
   sync                          Update local package index
   -l [--installed]              List available or installed packages
@@ -1571,6 +1769,8 @@ Usage:
   -au [-y] [pkg...|all]         Update packages and restore missing dependencies
   -r [-y] <pkg>...              Remove installed package files
   -rs [-y] <pkg>...             Remove packages and their unused dependencies
+  --config | config             Show active /etc/wcl.conf settings
+  --init-config                 Auto-detect system and generate /etc/wcl.conf
 `, version, getRepoURL())
 }
 
@@ -1585,6 +1785,15 @@ func parseGlobalFlags(raw []string) []string {
 		}
 		if strings.HasPrefix(a, "--root=") {
 			targetRoot = filepath.Clean(strings.TrimPrefix(a, "--root="))
+			continue
+		}
+		if (a == "--config-file" || a == "-c") && i+1 < len(raw) {
+			customConfigPath = raw[i+1]
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--config-file=") {
+			customConfigPath = strings.TrimPrefix(a, "--config-file=")
 			continue
 		}
 		out = append(out, a)
@@ -1616,6 +1825,7 @@ func main() {
 	var err error
 	switch cmd {
 	case "sync":
+		_ = ensureGlobalWCLConf(false)
 		err = cmdSync()
 	case "-l", "list":
 		installedOnly := len(args) > 0 && (args[0] == "--installed" || args[0] == "-i")
@@ -1633,13 +1843,25 @@ func main() {
 			err = cmdInfo(args[0])
 		}
 	case "-a", "install":
+		_ = ensureGlobalWCLConf(false)
 		err = cmdInstall(args, autoYes)
 	case "-au", "update":
+		_ = ensureGlobalWCLConf(false)
 		err = cmdUpdate(args, autoYes)
 	case "-r", "remove":
+		_ = ensureGlobalWCLConf(false)
 		err = cmdRemove(args, autoYes, false)
 	case "-rs", "-Rs", "remove-deps":
+		_ = ensureGlobalWCLConf(false)
 		err = cmdRemove(args, autoYes, true)
+	case "--config", "config":
+		err = cmdShowConfig()
+	case "--init-config", "init-config":
+		if targetRoot == "/" && os.Geteuid() != 0 {
+			err = errors.New("root privileges required (run with sudo)")
+		} else {
+			err = ensureGlobalWCLConf(true)
+		}
 	case "-h", "--help", "help":
 		usage()
 	case "-v", "--version", "version":
