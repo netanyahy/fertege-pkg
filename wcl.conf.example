@@ -110,7 +110,10 @@ gpu_driver = nvidia
 
 
 [kernel]
-# Kernel and memory tuning
+# Kernel version to install/configure on 'make-wcl apply' (e.g. 7.4.0-wcl-wcl; empty = do not touch)
+version =
+# Bootloader to update: auto, systemd-boot, grub, none
+bootloader = auto
 cmdline_extra = nvidia-drm.modeset=1
 swappiness = 10
 zram = false

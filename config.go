@@ -846,6 +846,8 @@ gpu_driver = %s
 
 
 [kernel]
+version =
+bootloader = auto
 cmdline_extra = %s
 swappiness = %s
 zram = %s
