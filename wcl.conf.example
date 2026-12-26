@@ -5,7 +5,7 @@
 
 [pkg]
 # Repository mirrors in priority order (URLs or IPs, comma-separated).
-# If a mirror fails, wcl-pkg automatically falls through to the next one.
+# If a mirror fails, fertege automatically falls through to the next one.
 mirrors = https://pkg.ptzcats.ru, http://192.168.5.45
 
 # Direct fallback IP when DNS fails for a hostname mirror (empty = disabled).
@@ -32,7 +32,7 @@ verify_sha256 = true
 auto_sync = false
 sync_ttl = 3600
 
-# Keep .txz archives in /var/cache/wcl-pkg after install (false = clean immediately).
+# Keep .txz archives in /var/cache/fertege after install (false = clean immediately).
 keep_cache = false
 cache_max_mb = 500
 
@@ -49,7 +49,7 @@ clean_orphans = false
 ignore_pkg =
 
 # Extra protected packages that cannot be removed with -r / -rs.
-hold_pkg = wcl-pkg, wcl-kernel
+hold_pkg = fertege, wcl-kernel
 
 # Extra paths that packages will never overwrite.
 protected_paths = /etc/wcl.conf
@@ -66,10 +66,10 @@ color = auto
 progress_style = bar
 
 # Transaction log path (empty = disabled).
-log_file = /var/log/wcl-pkg.log
+log_file = /var/log/fertege.log
 
 # Hooks directory (executable scripts in hooks_dir/pre/ and hooks_dir/post/).
-hooks_dir = /etc/wcl-pkg.d/hooks
+hooks_dir = /etc/fertege.d/hooks
 
 
 [system]

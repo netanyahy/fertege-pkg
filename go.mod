@@ -1,3 +1,3 @@
-module wcl-pkg
+module fertege
 
 go 1.22

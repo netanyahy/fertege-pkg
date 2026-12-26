@@ -1,46 +1,46 @@
-# wcl-pkg
+# Fertege
 
 Static Go package manager (`CGO_ENABLED=0`) for **White Cat Linux** backed by [https://pkg.ptzcats.ru/](https://pkg.ptzcats.ru/).
 
 ## Build
 
 ```sh
-CGO_ENABLED=0 go build -ldflags="-s -w" -o wcl-pkg .
+CGO_ENABLED=0 go build -ldflags="-s -w" -o fertege .
 ```
 
 ## Usage
 
 ```sh
-sudo wcl-pkg sync
-wcl-pkg -l [--installed]
-wcl-pkg -s <query>
-wcl-pkg -i <pkg>
-sudo wcl-pkg -a [-y] <pkg>...
-sudo wcl-pkg -au [-y] [pkg...|all]
-sudo wcl-pkg -r [-y] <pkg>...
-sudo wcl-pkg -rs [-y] <pkg>...
-wcl-pkg --config
-sudo wcl-pkg --init-config
-sudo wcl-pkg edit
-sudo wcl-pkg apply [--dry-run] [--no-pkg] [-y]
+sudo fertege sync
+fertege -l [--installed]
+fertege -s <query>
+fertege -i <pkg>
+sudo fertege -a [-y] <pkg>...
+sudo fertege -au [-y] [pkg...|all]
+sudo fertege -r [-y] <pkg>...
+sudo fertege -rs [-y] <pkg>...
+fertege --config
+sudo fertege --init-config
+sudo fertege edit
+sudo fertege apply [--dry-run] [--no-pkg] [-y]
 ```
 
 ## Global Configuration (`/etc/wcl.conf`)
 
-On the first root invocation, `wcl-pkg` automatically detects the current system
+On the first root invocation, `fertege` automatically detects the current system
 and generates `/etc/wcl.conf` if it does not exist yet (see [wcl.conf.example](wcl.conf.example)).
 System settings (`hostname`, `timezone`, `locale`, `su = sudo|doas|both`, `wm = dwm|xfce|kde|gnome|...`,
-`zram`, `packages`, etc.) are applied live via `sudo wcl-pkg apply` or `sudo make-wcl apply`.
+`zram`, `packages`, etc.) are applied live via `sudo fertege apply` or `sudo make-wcl apply`.
 
-Use `wcl-pkg -s lsd` to search and `sudo wcl-pkg -a lsd` to install.
+Use `fertege -s lsd` to search and `sudo fertege -a lsd` to install.
 The named commands remain available for scripts.
 
 ## Updates and dependency repair
 
-Starting with 1.0.2, use `-au` to update packages. To upgrade an older client, run `sudo wcl-pkg update wcl-pkg` first.
+Starting with 1.0.2, use `-au` to update packages.
 
-`sudo wcl-pkg -au` checks the complete dependency graph of installed packages,
-even when their versions are unchanged. Use `sudo wcl-pkg -au xorg-server`
+`sudo fertege -au` checks the complete dependency graph of installed packages,
+even when their versions are unchanged. Use `sudo fertege -au xorg-server`
 to limit the check to one package and its dependencies. Empty installation
 records are scheduled for reinstallation. Archives are downloaded and verified
 before installation starts. This does not verify individual installed files.

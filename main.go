@@ -34,7 +34,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.0.8"
+	version           = "1.1.0"
 )
 
 var (
@@ -52,10 +52,10 @@ func rootPath(abs string) string {
 	return filepath.Join(targetRoot, rel)
 }
 
-func stateDir() string     { return rootPath("/var/lib/wcl-pkg") }
-func installedDir() string { return rootPath("/var/lib/wcl-pkg/installed") }
-func cacheDir() string     { return rootPath("/var/cache/wcl-pkg") }
-func indexFile() string    { return rootPath("/var/lib/wcl-pkg/index.json") }
+func stateDir() string     { return rootPath("/var/lib/fertege") }
+func installedDir() string { return rootPath("/var/lib/fertege/installed") }
+func cacheDir() string     { return rootPath("/var/cache/fertege") }
+func indexFile() string    { return rootPath("/var/lib/fertege/index.json") }
 
 // Protected paths that must never be overwritten on White Cat Linux (LFS)
 var protectedExact = map[string]bool{
@@ -71,7 +71,7 @@ var protectedExact = map[string]bool{
 	"etc/resolv.conf":       true,
 	"etc/inittab":           true,
 	"etc/wcl.conf":          true,
-	"etc/wcl-pkg.conf":      true,
+	"etc/fertege.conf":      true,
 	"etc/sudoers":           true,
 	"etc/issue":             true,
 	"etc/sysconfig/network": true,
@@ -395,7 +395,7 @@ func loadInstalled() map[string]InstalledRecord {
 		if err := json.Unmarshal(b, &rec); err == nil && rec.Name != "" {
 			res[rec.Name] = rec
 		} else {
-			fmt.Fprintf(os.Stderr, "warning: invalid package record %s, reinstall with wcl-pkg -a %s\n", e.Name(), strings.TrimSuffix(e.Name(), ".json"))
+			fmt.Fprintf(os.Stderr, "warning: invalid package record %s, reinstall with fertege -a %s\n", e.Name(), strings.TrimSuffix(e.Name(), ".json"))
 		}
 	}
 	return res
@@ -585,7 +585,7 @@ func copyDownload(dst io.Writer, resp *http.Response, total int64, cfg *WCLConfi
 
 // Replace a running executable via rename, never by truncating its inode.
 func replaceManager(src string) error {
-	dest := rootPath("/usr/bin/wcl-pkg")
+	dest := rootPath("/usr/bin/fertege")
 	dir := filepath.Dir(dest)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -595,14 +595,14 @@ func replaceManager(src string) error {
 		return err
 	}
 	if !st.Mode().IsRegular() || st.Size() == 0 {
-		return errors.New("invalid wcl-pkg executable")
+		return errors.New("invalid fertege executable")
 	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.CreateTemp(dir, ".wcl-pkg-*")
+	out, err := os.CreateTemp(dir, ".fertege-*")
 	if err != nil {
 		return err
 	}
@@ -741,7 +741,7 @@ func installPackage(p Package, reason string, cfg *WCLConfig) error {
 	}
 
 	// Stage into temporary directory via `xz -dc | tar -xp` so symlinks, hardlinks, permissions, xattrs are preserved cleanly
-	stageDir, err := os.MkdirTemp("", "wcl-pkg-stage-*")
+	stageDir, err := os.MkdirTemp("", "fertege-stage-*")
 	if err != nil {
 		return err
 	}
@@ -837,11 +837,11 @@ func installPackage(p Package, reason string, cfg *WCLConfig) error {
 	// Ensure stage root and critical system directories never carry 0700 modes from badly packed archives.
 	sanitizeStagePermissions(stageDir)
 
-	if p.Name == "wcl-pkg" {
-		if len(installedFiles) != 1 || installedFiles[0] != "/usr/bin/wcl-pkg" {
-			return errors.New("unexpected wcl-pkg layout")
+	if p.Name == "fertege" {
+		if len(installedFiles) != 1 || installedFiles[0] != "/usr/bin/fertege" {
+			return errors.New("unexpected fertege layout")
 		}
-		if err := replaceManager(filepath.Join(stageDir, "usr/bin/wcl-pkg")); err != nil {
+		if err := replaceManager(filepath.Join(stageDir, "usr/bin/fertege")); err != nil {
 			return err
 		}
 	} else {
@@ -1497,7 +1497,7 @@ func installPlan(plan []Package, explicit map[string]bool) error {
 
 func cmdInstall(names []string, autoYes bool) error {
 	if len(names) == 0 {
-		return errors.New("usage: wcl-pkg -a [-y] <pkg>...")
+		return errors.New("usage: fertege -a [-y] <pkg>...")
 	}
 	cfg := loadWCLConfig()
 	idx, err := loadIndex()
@@ -1554,14 +1554,14 @@ func cmdUpdate(args []string, autoYes bool) error {
 	recoverEmptyRecords(idx, inst)
 	// Standalone installations on the live system have no package record.
 	if targetRoot == "/" {
-		if _, ok := inst["wcl-pkg"]; !ok {
-			if st, e := os.Stat("/usr/bin/wcl-pkg"); e == nil && st.Mode().IsRegular() {
-				inst["wcl-pkg"] = InstalledRecord{Name: "wcl-pkg", Version: version + "-1"}
+		if _, ok := inst["fertege"]; !ok {
+			if st, e := os.Stat("/usr/bin/fertege"); e == nil && st.Mode().IsRegular() {
+				inst["fertege"] = InstalledRecord{Name: "fertege", Version: version + "-1"}
 			}
 		}
 	}
 	if len(inst) == 0 {
-		fmt.Println("No packages installed via wcl-pkg yet.")
+		fmt.Println("No packages installed via fertege yet.")
 		return nil
 	}
 	toUpdate, err := updatePlan(idx, inst, args)
@@ -1652,7 +1652,7 @@ func removePackageRecord(name string, inst map[string]InstalledRecord) (int, int
 	recPath := filepath.Join(installedDir(), name+".json")
 	b, err := os.ReadFile(recPath)
 	if err != nil {
-		return 0, 0, false, fmt.Errorf("package %q is not installed via wcl-pkg", name)
+		return 0, 0, false, fmt.Errorf("package %q is not installed via fertege", name)
 	}
 	var rec InstalledRecord
 	if err := json.Unmarshal(b, &rec); err != nil {
@@ -1700,7 +1700,7 @@ func removePackageRecord(name string, inst map[string]InstalledRecord) (int, int
 
 // Essential system packages that -rs will never auto-remove as unused dependencies.
 var essentialPackages = map[string]bool{
-	"wcl-pkg": true, "wcl-kernel": true, "wcl-kernel-devel": true,
+	"fertege": true, "wcl-kernel": true, "wcl-kernel-devel": true,
 	"aaa_base": true, "aaa_libraries": true, "aaa_terminfo": true,
 	"glibc": true, "glibc-solibs": true, "bash": true, "coreutils": true,
 	"tar": true, "xz": true, "gzip": true, "bzip2": true, "zstd": true,
@@ -1780,9 +1780,9 @@ func resolveRemoveDeps(idx *RepoIndex, inst map[string]InstalledRecord, names []
 func cmdRemove(names []string, autoYes bool, removeDeps bool) error {
 	if len(names) == 0 {
 		if removeDeps {
-			return errors.New("usage: wcl-pkg -rs [-y] <pkg>...")
+			return errors.New("usage: fertege -rs [-y] <pkg>...")
 		}
-		return errors.New("usage: wcl-pkg -r [-y] <pkg>...")
+		return errors.New("usage: fertege -r [-y] <pkg>...")
 	}
 	if os.Geteuid() != 0 {
 		return errors.New("root privileges required (run with sudo)")
@@ -1794,7 +1794,7 @@ func cmdRemove(names []string, autoYes bool, removeDeps bool) error {
 	inst := loadInstalled()
 	for _, name := range names {
 		if _, ok := inst[name]; !ok {
-			return fmt.Errorf("package %q is not installed via wcl-pkg", name)
+			return fmt.Errorf("package %q is not installed via fertege", name)
 		}
 		if cfg.Pkg.HoldPkg[name] {
 			return fmt.Errorf("package %q is protected by hold_pkg in /etc/wcl.conf", name)
@@ -1847,10 +1847,10 @@ func cmdRemove(names []string, autoYes bool, removeDeps bool) error {
 }
 
 func usage() {
-	fmt.Printf(`wcl-pkg %s - White Cat Linux package manager (repo: %s)
+	fmt.Printf(`fertege %s - White Cat Linux package manager (repo: %s)
 
 Usage:
-  wcl-pkg [--root <dir>] [--config-file <path>] <command>
+  fertege [--root <dir>] [--config-file <path>] <command>
 
   sync                          Update local package index
   -l [--installed]              List available or installed packages
@@ -1949,13 +1949,13 @@ func main() {
 		err = cmdList(installedOnly)
 	case "-s", "search":
 		if len(args) < 1 {
-			err = errors.New("usage: wcl-pkg -s <query>")
+			err = errors.New("usage: fertege -s <query>")
 		} else {
 			err = cmdSearch(args[0])
 		}
 	case "-i", "info":
 		if len(args) < 1 {
-			err = errors.New("usage: wcl-pkg -i <pkg>")
+			err = errors.New("usage: fertege -i <pkg>")
 		} else {
 			err = cmdInfo(args[0])
 		}
@@ -1984,7 +1984,7 @@ func main() {
 	case "-h", "--help", "help":
 		usage()
 	case "-v", "--version", "version":
-		fmt.Println("wcl-pkg", version)
+		fmt.Println(filepath.Base(os.Args[0]), version)
 	default:
 		usage()
 		os.Exit(1)

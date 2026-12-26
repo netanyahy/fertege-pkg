@@ -180,7 +180,7 @@ func TestWCLConfigParsingAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Legacy /etc/wcl-pkg.conf fallback when /etc/wcl.conf does not exist
+	// 1. Legacy /etc/fertege.conf fallback when /etc/wcl.conf does not exist
 	legacy := "repo=http://10.0.0.5\nfallback_ip=10.0.0.6\n"
 	if err := os.WriteFile(legacyConfigFile(), []byte(legacy), 0644); err != nil {
 		t.Fatal(err)
@@ -335,7 +335,7 @@ func TestAutoGenerateWCLConf(t *testing.T) {
 	_ = os.MkdirAll(rootPath("/etc"), 0755)
 	_ = os.MkdirAll(rootPath("/usr/bin"), 0755)
 	_ = os.WriteFile(rootPath("/etc/hostname"), []byte("friend-pc\n"), 0644)
-	_ = os.WriteFile(rootPath("/etc/wcl-pkg.conf"), []byte("repo=http://10.20.30.40\nfallback_ip=10.20.30.41\n"), 0644)
+	_ = os.WriteFile(rootPath("/etc/fertege.conf"), []byte("repo=http://10.20.30.40\nfallback_ip=10.20.30.41\n"), 0644)
 	_ = os.WriteFile(rootPath("/usr/bin/startfluxbox"), []byte("#!/bin/sh\n"), 0755)
 	_ = os.WriteFile(rootPath("/usr/bin/pipewire"), []byte("#!/bin/sh\n"), 0755)
 
