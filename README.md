@@ -39,6 +39,8 @@ The named commands remain available for scripts.
 
 Starting with 1.0.2, use `-au` to update packages.
 
+Since 1.1.1, `-au` skips older package versions, including dependencies. Numeric releases are compared before build numbers. For `git.<hash>` packages, increment the build number for each revision. An explicit `-a` still reinstalls the requested package from the active index.
+
 `sudo fertege -au` checks the complete dependency graph of installed packages,
 even when their versions are unchanged. Use `sudo fertege -au xorg-server`
 to limit the check to one package and its dependencies. Empty installation

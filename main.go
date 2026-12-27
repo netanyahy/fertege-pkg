@@ -34,7 +34,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.1.0"
+	version           = "1.1.1"
 )
 
 var (
@@ -423,7 +423,7 @@ func cmdList(installedOnly bool) error {
 		}
 		status := "available"
 		if ok {
-			if rec.Version == p.Version {
+			if !newer(p.Version, rec.Version) {
 				status = "installed"
 			} else {
 				status = "update->" + p.Version
@@ -1364,7 +1364,7 @@ func resolveDeps(idx *RepoIndex, inst map[string]InstalledRecord, names []string
 			}
 		}
 		rec, exists := inst[name]
-		if explicit[name] || !exists || rec.Version != p.Version {
+		if explicit[name] || !exists || newer(p.Version, rec.Version) {
 			order = append(order, p)
 		}
 		return nil
@@ -1552,10 +1552,10 @@ func cmdUpdate(args []string, autoYes bool) error {
 	}
 	inst := loadInstalled()
 	recoverEmptyRecords(idx, inst)
-	// Standalone installations on the live system have no package record.
+	// Use the running system binary as a floor if its record is missing or stale.
 	if targetRoot == "/" {
-		if _, ok := inst["fertege"]; !ok {
-			if st, e := os.Stat("/usr/bin/fertege"); e == nil && st.Mode().IsRegular() {
+		if rec, ok := inst["fertege"]; !ok || newer(version+"-1", rec.Version) {
+			if exe, e := os.Executable(); e == nil && exe == "/usr/bin/fertege" {
 				inst["fertege"] = InstalledRecord{Name: "fertege", Version: version + "-1"}
 			}
 		}
