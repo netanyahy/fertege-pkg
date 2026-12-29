@@ -47,6 +47,20 @@ to limit the check to one package and its dependencies. Empty installation
 records are scheduled for reinstallation. Archives are downloaded and verified
 before installation starts. This does not verify individual installed files.
 
+## Terminal output
+
+Fertege 1.1.3 shows requested packages in light gray and dependencies in darker gray.
+When updating all packages, it uses the recorded installation reason.
+Packages without a recorded reason keep the terminal's default color.
+
+With `progress_style = bar`, parallel downloads show one progress bar per active
+package and a total row. Use `progress_style = simple` for line-by-line output.
+Set `color = never` in the `[pkg]` section of `/etc/wcl.conf` to disable colors.
+
+## Package renames
+
+Since 1.1.2, install and update follow previous_names for renamed WCL packages. The original installed record is saved with a .before-rename suffix. After upgrading from an earlier client, run fertege -au again to apply renames.
+
 ## License
 
 BSD-2-Clause — see [LICENSE](LICENSE).

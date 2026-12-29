@@ -679,6 +679,8 @@ func detectSystemWM() (wm, compositor string) {
 		{"xfce", []string{"/usr/bin/startxfce4", "/usr/bin/xfce4-session"}},
 		{"kde", []string{"/usr/bin/startplasma-x11"}},
 		{"gnome", []string{"/usr/bin/gnome-session"}},
+		{"wcl-cosmic", []string{"/usr/bin/wcl-start-wclcosmic"}},
+		{"cosmic", []string{"/usr/bin/wcl-start-cosmic"}},
 		{"fluxbox", []string{"/usr/bin/startfluxbox", "/usr/bin/fluxbox"}},
 		{"windowmaker", []string{"/usr/bin/wmaker"}},
 	}
@@ -832,6 +834,7 @@ wifi_backend = wpa_supplicant
 
 
 [desktop]
+# Wayland: wm = cosmic or wm = wcl-cosmic
 wm = %s
 compositor = %s
 xkb_layout = %s

@@ -34,7 +34,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.1.1"
+	version           = "1.1.3"
 )
 
 var (
@@ -96,16 +96,18 @@ type RepoIndex struct {
 }
 
 type Package struct {
-	Name        string   `json:"name"`
-	Version     string   `json:"version"`
-	Arch        string   `json:"arch"`
-	Category    string   `json:"category"`
-	Filename    string   `json:"filename"`
-	URL         string   `json:"url"`
-	Size        int64    `json:"size"`
-	SHA256      string   `json:"sha256"`
-	Deps        []string `json:"deps"`
-	Description string   `json:"description"`
+	displayColor  string   // Only used in a transaction plan. Never stored in the index.
+	PreviousNames []string `json:"previous_names,omitempty"`
+	Name          string   `json:"name"`
+	Version       string   `json:"version"`
+	Arch          string   `json:"arch"`
+	Category      string   `json:"category"`
+	Filename      string   `json:"filename"`
+	URL           string   `json:"url"`
+	Size          int64    `json:"size"`
+	SHA256        string   `json:"sha256"`
+	Deps          []string `json:"deps"`
+	Description   string   `json:"description"`
 }
 
 type InstalledRecord struct {
@@ -157,7 +159,7 @@ func fallbackHTTPSClient(cfg *WCLConfig, ip, serverName string) *http.Client {
 	return &http.Client{Transport: tr, Timeout: totalTO}
 }
 
-func httpGetSingleURL(cfg *WCLConfig, rawURL string) (*http.Response, error) {
+func httpGetSingleURL(cfg *WCLConfig, rawURL string, warnings io.Writer) (*http.Response, error) {
 	if cfg == nil {
 		cfg = loadWCLConfig()
 	}
@@ -228,7 +230,7 @@ func httpGetSingleURL(cfg *WCLConfig, rawURL string) (*http.Response, error) {
 		return nil, fmt.Errorf("request to %s failed", rawURL)
 	}
 
-	fmt.Fprintf(os.Stderr, "Warning: cannot connect to %s, falling back to direct IP %s...\n", hostName, fbIP)
+	fmt.Fprintf(warnings, "Warning: cannot connect to %s, falling back to direct IP %s...\n", hostName, fbIP)
 	if u.Scheme == "https" {
 		if resp2, err2 := fallbackHTTPSClient(cfg, fbIP, hostName).Get(rawURL); err2 == nil && resp2.StatusCode < 500 {
 			netMu.Lock()
@@ -261,6 +263,10 @@ func httpGetSingleURL(cfg *WCLConfig, rawURL string) (*http.Response, error) {
 }
 
 func httpGetFromMirrors(cfg *WCLConfig, relPath string) (*http.Response, string, error) {
+	return getFromMirrors(cfg, relPath, os.Stderr)
+}
+
+func getFromMirrors(cfg *WCLConfig, relPath string, warnings io.Writer) (*http.Response, string, error) {
 	if cfg == nil {
 		cfg = loadWCLConfig()
 	}
@@ -284,7 +290,7 @@ func httpGetFromMirrors(cfg *WCLConfig, relPath string) (*http.Response, string,
 	var errs []string
 	for _, idx := range order {
 		rawURL := strings.TrimRight(mirrors[idx], "/") + "/" + rel
-		resp, err := httpGetSingleURL(cfg, rawURL)
+		resp, err := httpGetSingleURL(cfg, rawURL, warnings)
 		if err == nil && resp.StatusCode == http.StatusOK {
 			netMu.Lock()
 			activeMirrorIdx = idx
@@ -298,7 +304,7 @@ func httpGetFromMirrors(cfg *WCLConfig, relPath string) (*http.Response, string,
 			errs = append(errs, fmt.Sprintf("%s -> %v", mirrors[idx], err))
 		}
 		if len(order) > 1 {
-			fmt.Fprintf(os.Stderr, "Mirror %s failed, trying next mirror...\n", mirrors[idx])
+			fmt.Fprintf(warnings, "Mirror %s failed, trying next mirror...\n", mirrors[idx])
 		}
 	}
 	return nil, "", fmt.Errorf("all mirrors failed for %s: %s", rel, strings.Join(errs, "; "))
@@ -489,16 +495,21 @@ func cmdInfo(name string) error {
 }
 
 // Linux terminals report their current width through TIOCGWINSZ.
-func columns() int {
+func columns() int { w, _ := terminalSize(); return w }
+
+func terminalSize() (int, int) {
 	var win [4]uint16
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, os.Stdout.Fd(), syscall.TIOCGWINSZ, uintptr(unsafe.Pointer(&win)))
 	if errno != 0 || os.Getenv("TERM") == "dumb" {
-		return 0
+		return 0, 0
 	}
 	if win[1] == 0 {
-		return 80
+		win[1] = 80
 	}
-	return int(win[1])
+	if win[0] == 0 {
+		win[0] = 24
+	}
+	return int(win[1]), int(win[0])
 }
 
 type meter struct {
@@ -623,7 +634,7 @@ func replaceManager(src string) error {
 	return os.Rename(out.Name(), dest)
 }
 
-func downloadAndVerify(p Package, cfg *WCLConfig, quiet bool) (string, error) {
+func downloadAndVerify(p Package, cfg *WCLConfig, quiet bool, t *transfer) (string, error) {
 	if cfg == nil {
 		cfg = loadWCLConfig()
 	}
@@ -652,9 +663,13 @@ func downloadAndVerify(p Package, cfg *WCLConfig, quiet bool) (string, error) {
 		}
 	}
 	if !quiet && cfg.Pkg.ProgressStyle != "quiet" {
-		fmt.Printf("Downloading %s (%s)...\n", p.Filename, formatSize(p.Size))
+		fmt.Printf("Downloading %s (%s)...\n", p.label(cfg, p.Filename), formatSize(p.Size))
 	}
-	resp, _, err := httpGetFromMirrors(cfg, strings.TrimLeft(p.URL, "/"))
+	var warnings io.Writer = os.Stderr
+	if t != nil {
+		warnings = &t.warnings
+	}
+	resp, _, err := getFromMirrors(cfg, strings.TrimLeft(p.URL, "/"), warnings)
 	if err != nil {
 		return "", err
 	}
@@ -665,7 +680,12 @@ func downloadAndVerify(p Package, cfg *WCLConfig, quiet bool) (string, error) {
 		return "", err
 	}
 	h := sha256.New()
-	copyErr := copyDownload(io.MultiWriter(f, h), resp, p.Size, cfg, quiet)
+	dst := io.MultiWriter(f, h)
+	if t != nil {
+		t.network = true
+		dst = io.MultiWriter(dst, t)
+	}
+	copyErr := copyDownload(dst, resp, p.Size, cfg, quiet)
 	closeErr := f.Close()
 	if copyErr != nil {
 		os.Remove(tmp)
@@ -735,7 +755,7 @@ func installPackage(p Package, reason string, cfg *WCLConfig) error {
 	if os.Geteuid() != 0 {
 		return errors.New("root privileges required (run with sudo)")
 	}
-	txzPath, err := downloadAndVerify(p, cfg, false)
+	txzPath, err := downloadAndVerify(p, cfg, false, nil)
 	if err != nil {
 		return err
 	}
@@ -929,7 +949,7 @@ func installPackage(p Package, reason string, cfg *WCLConfig) error {
 			pruneCacheByMaxMB(cfg.Pkg.CacheMaxMB)
 		}
 	}
-	fmt.Printf("Installed %s (%s) [%d files]\n", p.Name, p.Version, len(installedFiles))
+	fmt.Printf("Installed %s (%s) [%d files]\n", p.label(cfg, p.Name), p.Version, len(installedFiles))
 	appendLog(cfg, "INSTALL", fmt.Sprintf("%s %s (%d files)", p.Name, p.Version, len(installedFiles)))
 	return nil
 }
@@ -1382,8 +1402,18 @@ func updatePlan(idx *RepoIndex, inst map[string]InstalledRecord, args []string) 
 	roots := append([]string(nil), args...)
 	if len(args) == 0 || (len(args) == 1 && args[0] == "all") {
 		roots = nil
+		ignored := cfg.Pkg.IgnorePkg
+		for _, p := range idx.Packages {
+			if p.Category == "wcl" {
+				for _, prev := range p.PreviousNames {
+					if ignored[prev] {
+						ignored[p.Name] = true
+					}
+				}
+			}
+		}
 		for name := range inst {
-			if cfg.Pkg.IgnorePkg[name] {
+			if ignored[name] {
 				fmt.Printf("Skipping ignored package: %s\n", name)
 				continue
 			}
@@ -1402,6 +1432,35 @@ func updatePlan(idx *RepoIndex, inst map[string]InstalledRecord, args []string) 
 	return resolveDeps(idx, inst, roots, false)
 }
 
+// Mark the plan before printing or starting download workers. Display roles
+// are independent of installation reasons used for dependency removal.
+func markPlan(plan []Package, requested []string, installed map[string]InstalledRecord, update bool) {
+	all := update && (len(requested) == 0 || (len(requested) == 1 && requested[0] == "all"))
+	targets := make(map[string]bool, len(requested))
+	for _, name := range requested {
+		targets[name] = true
+	}
+	for i := range plan {
+		p := &plan[i]
+		rec, exists := installed[p.Name]
+		switch {
+		case !all && targets[p.Name], all && rec.Reason == "explicit":
+			p.displayColor = "38;5;251"
+		case !all, !exists, rec.Reason == "dep":
+			p.displayColor = "38;5;245"
+		default:
+			p.displayColor = ""
+		}
+	}
+}
+
+func (p Package) label(cfg *WCLConfig, text string) string {
+	if p.displayColor == "" {
+		return text
+	}
+	return colorize(cfg, p.displayColor, text)
+}
+
 func downloadPlan(plan []Package, cfg *WCLConfig) error {
 	workers := cfg.Pkg.ParallelDownloads
 	if workers < 1 {
@@ -1409,7 +1468,7 @@ func downloadPlan(plan []Package, cfg *WCLConfig) error {
 	}
 	if workers == 1 || len(plan) <= 1 {
 		for _, p := range plan {
-			if _, err := downloadAndVerify(p, cfg, false); err != nil {
+			if _, err := downloadAndVerify(p, cfg, false, nil); err != nil {
 				return err
 			}
 		}
@@ -1421,40 +1480,7 @@ func downloadPlan(plan []Package, cfg *WCLConfig) error {
 	if cfg.Pkg.ProgressStyle != "quiet" {
 		fmt.Printf("Downloading %d packages (%d parallel)...\n", len(plan), workers)
 	}
-	sem := make(chan struct{}, workers)
-	var wg sync.WaitGroup
-	var errMu sync.Mutex
-	var firstErr error
-	for _, pkg := range plan {
-		p := pkg
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			errMu.Lock()
-			failed := firstErr != nil
-			errMu.Unlock()
-			if failed {
-				return
-			}
-			if _, err := downloadAndVerify(p, cfg, true); err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				errMu.Unlock()
-				return
-			}
-			if cfg.Pkg.ProgressStyle != "quiet" {
-				errMu.Lock()
-				fmt.Printf("  Downloaded %s (%s)\n", p.Filename, formatSize(p.Size))
-				errMu.Unlock()
-			}
-		}()
-	}
-	wg.Wait()
-	return firstErr
+	return downloadParallel(plan, cfg, workers)
 }
 
 func installPlan(plan []Package, explicit map[string]bool) error {
@@ -1505,6 +1531,9 @@ func cmdInstall(names []string, autoYes bool) error {
 		return err
 	}
 	inst := loadInstalled()
+	if err := migrateNames(idx, inst, names); err != nil {
+		return err
+	}
 	pkgs, err := resolveDeps(idx, inst, names, true)
 	if err != nil {
 		return err
@@ -1513,9 +1542,10 @@ func cmdInstall(names []string, autoYes bool) error {
 	for _, p := range pkgs {
 		totalBytes += p.Size
 	}
+	markPlan(pkgs, names, inst, false)
 	fmt.Println("Packages to install:")
 	for _, p := range pkgs {
-		fmt.Printf("  %s (%s) [%s]\n", p.Name, p.Version, formatSize(p.Size))
+		fmt.Printf("  %s (%s) [%s]\n", p.label(cfg, p.Name), p.Version, formatSize(p.Size))
 	}
 	fmt.Printf("Total download size: %s\n", formatSize(totalBytes))
 	if !autoYes && !cfg.Pkg.AutoConfirm && !confirmPrompt("You would install packages? [Y/n]: ", true) {
@@ -1551,6 +1581,9 @@ func cmdUpdate(args []string, autoYes bool) error {
 		return err
 	}
 	inst := loadInstalled()
+	if err := migrateNames(idx, inst, args); err != nil {
+		return err
+	}
 	recoverEmptyRecords(idx, inst)
 	// Use the running system binary as a floor if its record is missing or stale.
 	if targetRoot == "/" {
@@ -1573,6 +1606,8 @@ func cmdUpdate(args []string, autoYes bool) error {
 		return nil
 	}
 	var totalBytes int64
+	cfg := loadWCLConfig()
+	markPlan(toUpdate, args, inst, true)
 	fmt.Println("Packages to update:")
 	for _, p := range toUpdate {
 		totalBytes += p.Size
@@ -1580,10 +1615,9 @@ func cmdUpdate(args []string, autoYes bool) error {
 		if old, ok := inst[p.Name]; ok {
 			from = old.Version
 		}
-		fmt.Printf("  %s (%s -> %s) [%s]\n", p.Name, from, p.Version, formatSize(p.Size))
+		fmt.Printf("  %s (%s -> %s) [%s]\n", p.label(cfg, p.Name), from, p.Version, formatSize(p.Size))
 	}
 	fmt.Printf("Total download size: %s\n", formatSize(totalBytes))
-	cfg := loadWCLConfig()
 	if !autoYes && !cfg.Pkg.AutoConfirm && !confirmPrompt("You would update packages? [Y/n]: ", true) {
 		fmt.Println("Aborted.")
 		return nil

@@ -95,7 +95,7 @@ wifi_backend = wpa_supplicant
 
 
 [desktop]
-# X11 / dwm / audio defaults
+# Wayland: wm = cosmic (wcl-start-cosmic) or wm = wcl-cosmic (wcl-start-wclcosmic)
 wm = dwm
 compositor = picom
 xkb_layout = us,ru
