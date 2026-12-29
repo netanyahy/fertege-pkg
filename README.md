@@ -53,6 +53,9 @@ Fertege 1.1.3 shows requested packages in light gray and dependencies in darker 
 When updating all packages, it uses the recorded installation reason.
 Packages without a recorded reason keep the terminal's default color.
 
+Since 1.1.4, single downloads show the package name, size, speed, progress bar
+and percentage on one line when the terminal is wide enough.
+
 With `progress_style = bar`, parallel downloads show one progress bar per active
 package and a total row. Use `progress_style = simple` for line-by-line output.
 Set `color = never` in the `[pkg]` section of `/etc/wcl.conf` to disable colors.

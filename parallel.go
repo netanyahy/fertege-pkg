@@ -66,6 +66,10 @@ func speed(n int64, start time.Time) int64 {
 	return int64(float64(n) / max(time.Since(start).Seconds(), 0.001))
 }
 
+func liveProgress(cfg *WCLConfig) bool {
+	return (cfg.Pkg.ProgressStyle == "bar" || cfg.Pkg.ProgressStyle == "") && columns() > 0
+}
+
 // Workers count bytes. Only the scheduler moves the cursor or prints rows.
 func downloadParallel(plan []Package, cfg *WCLConfig, workers int) error {
 	type result struct {
@@ -85,7 +89,7 @@ func downloadParallel(plan []Package, cfg *WCLConfig, workers int) error {
 	next, done, lines := 0, 0, 0
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	live := (cfg.Pkg.ProgressStyle == "bar" || cfg.Pkg.ProgressStyle == "") && columns() > 0
+	live := liveProgress(cfg)
 	var finished, warnings string
 	for {
 		for firstErr == nil && next < len(plan) && len(active) < workers {

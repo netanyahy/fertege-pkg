@@ -34,7 +34,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.1.3"
+	version           = "1.1.4"
 )
 
 var (
@@ -331,7 +331,7 @@ func cmdSync() error {
 	}
 	defer resp.Body.Close()
 	var buf bytes.Buffer
-	if err := copyDownload(&buf, resp, resp.ContentLength, cfg, false); err != nil {
+	if err := copyDownload(&buf, resp, resp.ContentLength, cfg, false, nil); err != nil {
 		return err
 	}
 	data := buf.Bytes()
@@ -513,6 +513,8 @@ func terminalSize() (int, int) {
 }
 
 type meter struct {
+	pkg         *Package
+	cfg         *WCLConfig
 	start, last time.Time
 	total, n    int64
 }
@@ -528,6 +530,14 @@ func (m *meter) draw(done bool) {
 		return
 	}
 	rate := float64(m.n) / math.Max(now.Sub(m.start).Seconds(), 0.001)
+	if m.pkg != nil {
+		fraction := -1.0
+		if m.total > 0 {
+			fraction = float64(m.n) / float64(m.total)
+		}
+		fmt.Printf("\r\033[2K%s", progressRow(m.cfg, *m.pkg, width, m.n, int64(rate), fraction, false))
+		return
+	}
 	label := formatSize(m.n)
 	if m.total > 0 {
 		label += " / " + formatSize(m.total)
@@ -574,7 +584,7 @@ func (m *meter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func copyDownload(dst io.Writer, resp *http.Response, total int64, cfg *WCLConfig, quiet bool) error {
+func copyDownload(dst io.Writer, resp *http.Response, total int64, cfg *WCLConfig, quiet bool, pkg *Package) error {
 	if total <= 0 {
 		total = resp.ContentLength
 	}
@@ -586,7 +596,7 @@ func copyDownload(dst io.Writer, resp *http.Response, total int64, cfg *WCLConfi
 		_, err := io.Copy(dst, resp.Body)
 		return err
 	}
-	m := &meter{start: time.Now(), total: total}
+	m := &meter{start: time.Now(), total: total, pkg: pkg, cfg: cfg}
 	m.draw(false)
 	_, err := io.Copy(io.MultiWriter(dst, m), resp.Body)
 	m.draw(true)
@@ -662,7 +672,7 @@ func downloadAndVerify(p Package, cfg *WCLConfig, quiet bool, t *transfer) (stri
 			return dest, nil
 		}
 	}
-	if !quiet && cfg.Pkg.ProgressStyle != "quiet" {
+	if !quiet && cfg.Pkg.ProgressStyle != "quiet" && !liveProgress(cfg) {
 		fmt.Printf("Downloading %s (%s)...\n", p.label(cfg, p.Filename), formatSize(p.Size))
 	}
 	var warnings io.Writer = os.Stderr
@@ -685,7 +695,7 @@ func downloadAndVerify(p Package, cfg *WCLConfig, quiet bool, t *transfer) (stri
 		t.network = true
 		dst = io.MultiWriter(dst, t)
 	}
-	copyErr := copyDownload(dst, resp, p.Size, cfg, quiet)
+	copyErr := copyDownload(dst, resp, p.Size, cfg, quiet, &p)
 	closeErr := f.Close()
 	if copyErr != nil {
 		os.Remove(tmp)

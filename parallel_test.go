@@ -82,3 +82,28 @@ func TestParallelProgress(t *testing.T) {
 		t.Fatal("expected failure")
 	}
 }
+
+func TestSinglePackageProgress(t *testing.T) {
+	old := targetRoot
+	targetRoot = t.TempDir()
+	defer func() { targetRoot = old }()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "abcd")
+		w.(http.Flusher).Flush()
+		time.Sleep(120 * time.Millisecond)
+		fmt.Fprint(w, "efgh")
+	}))
+	defer server.Close()
+	cfg := defaultWCLConfig()
+	cfg.Pkg.Mirrors = []string{server.URL}
+	cfg.Pkg.AllowInsecureHTTP = true
+	cfg.Pkg.CustomRepo = ""
+	plan := []Package{{Name: "nfacct", Filename: "nfacct.txz", URL: "nfacct", Size: 8}}
+	markPlan(plan, []string{"nfacct"}, nil, false)
+	if err := downloadPlan(plan, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(cacheDir(), plan[0].Filename)); err != nil || string(data) != "abcdefgh" {
+		t.Fatal("bad download", err)
+	}
+}
