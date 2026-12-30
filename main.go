@@ -34,7 +34,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.1.5"
+	version           = "1.1.6"
 )
 
 var (

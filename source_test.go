@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -94,5 +95,32 @@ func TestSourceInstallDependencies(t *testing.T) {
 	idx.Packages[2].Source = nil
 	if plan, err = sourceInstallPlan(idx, inst, []string{"app"}); err == nil || !strings.Contains(err.Error(), "shared") || plan != nil {
 		t.Fatal(plan, err)
+	}
+}
+
+func TestLinkerCompat(t *testing.T) {
+	root := t.TempDir()
+	lib, lib64, dest := filepath.Join(root, "lib"), filepath.Join(root, "lib64"), filepath.Join(root, "compat")
+	for _, dir := range []string{lib, lib64} {
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{lib + "/libiniparser.so.4", lib64 + "/libmnl.so.0", lib + "/libtinfo.so.6", lib64 + "/libtinfo.so", lib + "/libother.so.2"} {
+		if err := os.WriteFile(path, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("bash", "-ec", linkerCompat+`linker_compat "$@"; test "$LIBRARY_PATH" = "$1"`, "test", dest, lib, lib64)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	for name, want := range map[string]string{"libiniparser.so": lib + "/libiniparser.so.4", "libmnl.so": lib64 + "/libmnl.so.0"} {
+		if got, err := os.Readlink(filepath.Join(dest, name)); err != nil || got != want {
+			t.Fatalf("%s: got %q, want %q (%v)", name, got, want, err)
+		}
+	}
+	if entries, err := os.ReadDir(dest); err != nil || len(entries) != 2 {
+		t.Fatalf("unexpected links %v: %v", entries, err)
 	}
 }

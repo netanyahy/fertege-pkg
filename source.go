@@ -78,6 +78,29 @@ test -n "$(find . -type f ! -path './install/*' -print -quit)"
 tar --numeric-owner --owner=0 --group=0 -cJf /out/package.txz .
 `
 
+// Some packages install only the versioned SONAME. Keep compatibility links
+// inside the build sandbox and prefer existing development links in all paths.
+const linkerCompat = `
+linker_compat() {
+ local dest="$1" soname name libdir
+ shift
+ mkdir "$dest"
+ for soname in libtinfo.so.6 libmnl.so.0 libiniparser.so.4; do
+  name=${soname%.*}
+  for libdir in "$@"; do
+   if test -f "$libdir/$name"; then continue 2; fi
+  done
+  for libdir in "$@"; do
+   if test -f "$libdir/$soname"; then
+    ln -s "$libdir/$soname" "$dest/$name"
+    break
+   fi
+  done
+ done
+ export LIBRARY_PATH="$dest"
+}
+`
+
 func compileLocal(dir string, p Package, flags, jobs string) error {
 	if err := os.WriteFile(dir+"/makepkg", []byte(makepkg), 0755); err != nil {
 		return err
@@ -147,15 +170,8 @@ if ! command -v lzip >/dev/null; then
  chmod +x /tmp/lzip
  export PATH="$PATH:/tmp"
 fi
-# Some WCL libraries only ship a versioned SONAME in /lib64.
-mkdir /tmp/compat
-for soname in libtinfo.so.6 libmnl.so.0; do
- name=${soname%.*}
- if test ! -f "/usr/lib/$name" && test ! -f "/usr/lib64/$name" && test ! -f "/lib64/$name" && test -f "/lib64/$soname"; then
-  ln -s "/lib64/$soname" "/tmp/compat/$name"
- fi
-done
-export LIBRARY_PATH=/tmp/compat
+`+linkerCompat+`
+linker_compat /tmp/compat /usr/lib /usr/lib64 /lib64
 export TAR_OPTIONS=--no-same-owner
 bash wcl-build.sh`)
 	cmd := exec.Command("/usr/bin/bwrap", args...)
