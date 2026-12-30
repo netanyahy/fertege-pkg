@@ -1,6 +1,6 @@
 # Fertege
 
-Static Go package manager (`CGO_ENABLED=0`) for **White Cat Linux** backed by [https://pkg.ptzcats.ru/](https://pkg.ptzcats.ru/).
+Static Go package manager (`CGO_ENABLED=0`) for **White Cat Linux** backed by [https://pkg.ptzcats.ru/ pkg.wclinux.site](https://pkg.ptzcats.ru/).
 
 ## Build
 
