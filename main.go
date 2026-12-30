@@ -34,7 +34,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.1.7"
+	version           = "1.1.8"
 )
 
 var (
@@ -1909,11 +1909,11 @@ Usage:
   sync                          Update local package index
   -l [--installed]              List available or installed packages
   -src [-y] [--build-only] <pkg>...    Require source builds, no binary fallback
-  --binary                            Override use.src for -a or -au
+  -gb, --binary <pkg>...               Download and install binaries, overriding use.src
   -s <query>                    Search packages by name or description
   -i <pkg>                      Show package details
-  -a [-src|--binary] [-y] <pkg>...     Install packages (see [pkg] use.src)
-  -au [-src|--binary] [-y] [pkg...|all]         Update packages and restore missing dependencies
+  -a [-src|-gb] [-y] <pkg>...     Install packages (see [pkg] use.src)
+  -au [-src|-gb] [-y] [pkg...|all]     Update packages and restore missing dependencies
   -r [-y] <pkg>...              Remove installed package files
   -rs [-y] <pkg>...             Remove packages and their unused dependencies
   --config | config             Show active /etc/wcl.conf settings

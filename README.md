@@ -19,8 +19,9 @@ sudo fertege sync
 fertege -l [--installed]
 fertege -s <query>
 fertege -i <pkg>
-sudo fertege -a [--binary] [-y] <pkg>...
-sudo fertege -au [--binary] [-y] [pkg...|all]
+sudo fertege -gb <pkg>...
+sudo fertege -a [-gb|--binary] [-y] <pkg>...
+sudo fertege -au [-gb|--binary] [-y] [pkg...|all]
 sudo fertege -au -src [pkg...|all]
 sudo fertege -src <pkg>...
 fertege -src --build-only <pkg>
@@ -104,9 +105,21 @@ remain in place. The fallback needs its own confirmation even with `-y` or
 `auto_confirm`. Source download, verification and installation errors stop
 the operation.
 
-The default is `use.src = false`. Use `fertege -a --binary cava` or
-`fertege -au --binary` to force binaries for one command. Explicit `-src`
-and `--build-only` require source builds and conflict with `--binary`.
+The default is `use.src = false`.
+
+### Use binaries for one command (1.1.8)
+
+With `use.src = true`, use `-gb` (short for `--binary`) to download and install
+prebuilt packages and their required dependencies without changing the config.
+
+```sh
+sudo fertege -gb mozilla-firefox
+sudo fertege -a -gb mozilla-firefox
+sudo fertege -au -gb
+```
+
+The first two commands are equivalent. The last updates all packages using
+binaries. Both flags conflict with `-src` and `--build-only`.
 
 ### Require source builds
 

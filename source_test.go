@@ -196,3 +196,33 @@ func TestBinaryOffer(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestGetBinary(t *testing.T) {
+	for _, tc := range []struct {
+		cli, command, names string
+		yes                 bool
+	}{
+		{"-gb mozilla-firefox", "-a", "mozilla-firefox", false},
+		{"-gb -y one two", "-a", "one two", true},
+		{"-a -gb app", "-a", "app", false},
+		{"-au app -gb", "-au", "app", false},
+		{"-gb -au", "-au", "", false},
+		{"-gb -y -au app", "-au", "app", true},
+		{"-gb update app", "update", "app", false},
+		{"--binary app", "-a", "app", false},
+		{"install --binary app", "install", "app", false},
+	} {
+		raw, strict, only := splitSourceFlags(strings.Fields(tc.cli))
+		args, yes := splitYesFlag(raw[1:])
+		names, mode, err := chooseMode(args, true, strict)
+		if err != nil || only || raw[0] != tc.command || yes != tc.yes || mode != binaryInstall || strings.Join(names, " ") != tc.names {
+			t.Errorf("%s: %v %v %v", tc.cli, raw, mode, err)
+		}
+	}
+	for _, cli := range []string{"-gb -src app", "-src -gb app", "-au -gb --build-only"} {
+		raw, strict, _ := splitSourceFlags(strings.Fields(cli))
+		if _, _, err := chooseMode(raw[1:], true, strict); err == nil {
+			t.Errorf("%s accepted", cli)
+		}
+	}
+}

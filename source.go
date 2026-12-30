@@ -205,7 +205,7 @@ func chooseMode(args []string, prefer, strict bool) ([]string, installMode, erro
 	var names []string
 	binary := false
 	for _, arg := range args {
-		if arg == "--binary" {
+		if arg == "--binary" || arg == "-gb" {
 			binary = true
 		} else {
 			names = append(names, arg)
@@ -213,7 +213,7 @@ func chooseMode(args []string, prefer, strict bool) ([]string, installMode, erro
 	}
 	switch {
 	case binary && strict:
-		return nil, 0, fmt.Errorf("--binary conflicts with -src or --build-only")
+		return nil, 0, fmt.Errorf("-gb/--binary conflicts with -src or --build-only")
 	case strict:
 		return names, requireSource, nil
 	case prefer && !binary:
@@ -224,6 +224,8 @@ func chooseMode(args []string, prefer, strict bool) ([]string, installMode, erro
 }
 
 func splitSourceFlags(raw []string) ([]string, bool, bool) {
+	// Allow -gb as a standalone install command, just like -src.
+	binaryFirst := len(raw) > 0 && (raw[0] == "-gb" || raw[0] == "--binary")
 	var args []string
 	source, only := false, false
 	for _, a := range raw {
@@ -236,8 +238,11 @@ func splitSourceFlags(raw []string) ([]string, bool, bool) {
 		}
 		args = append(args, a)
 	}
-	if !source {
+	if !source && !binaryFirst {
 		return raw, false, false
+	}
+	if binaryFirst {
+		args = args[1:]
 	}
 	args, yes := splitYesFlag(args)
 	var clean []string
@@ -251,10 +256,13 @@ func splitSourceFlags(raw []string) ([]string, bool, bool) {
 	if len(clean) == 0 || (clean[0] != "-au" && clean[0] != "update" && clean[0] != "-a" && clean[0] != "install") {
 		clean = append([]string{"-a"}, clean...)
 	}
+	if binaryFirst {
+		clean = append(clean, raw[0])
+	}
 	if yes {
 		clean = append(clean, "-y")
 	}
-	return clean, true, only
+	return clean, source, only
 }
 
 func sourceInstallPlan(idx *RepoIndex, inst map[string]InstalledRecord, args []string, mode installMode) ([]Package, error) {
@@ -431,7 +439,7 @@ func offerBinary(p Package, mode installMode, only bool, err error, install func
 	}
 	fmt.Fprintf(os.Stderr, "%s: %v\n", p.Name, err)
 	if !confirmPrompt(fmt.Sprintf("Install repository binary %s %s (%s) instead? [y/N]: ", p.Name, p.Version, formatSize(p.Size)), false) {
-		return fmt.Errorf("%w; binary declined (retry with fertege -a --binary %s)", err, p.Name)
+		return fmt.Errorf("%w; binary declined (retry with fertege -gb %s)", err, p.Name)
 	}
 	return install()
 }
