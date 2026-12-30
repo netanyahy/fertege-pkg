@@ -34,7 +34,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.1.6"
+	version           = "1.1.7"
 )
 
 var (
@@ -1318,10 +1318,12 @@ func runLdconfig() {
 	}
 }
 
+// Keep buffered responses for subsequent per-package prompts.
+var promptInput = bufio.NewReader(os.Stdin)
+
 func confirmPrompt(prompt string, defaultYes bool) bool {
 	fmt.Print(prompt)
-	reader := bufio.NewReader(os.Stdin)
-	ans, err := reader.ReadString('\n')
+	ans, err := promptInput.ReadString('\n')
 	if err != nil {
 		return false
 	}
@@ -1587,7 +1589,7 @@ func recoverEmptyRecords(idx *RepoIndex, inst map[string]InstalledRecord) {
 	}
 }
 
-func cmdUpdate(args []string, autoYes, source, only bool) error {
+func cmdUpdate(args []string, autoYes bool, mode installMode, only bool) error {
 	if err := cmdSync(); err != nil {
 		return err
 	}
@@ -1623,8 +1625,8 @@ func cmdUpdate(args []string, autoYes, source, only bool) error {
 	var totalBytes int64
 	cfg := loadWCLConfig()
 	markPlan(toUpdate, args, inst, true)
-	if source {
-		return sourcePlan(toUpdate, inst, nil, autoYes, only)
+	if mode != binaryInstall {
+		return sourcePlan(toUpdate, inst, nil, autoYes, only, mode)
 	}
 	fmt.Println("Packages to update:")
 	for _, p := range toUpdate {
@@ -1906,11 +1908,12 @@ Usage:
 
   sync                          Update local package index
   -l [--installed]              List available or installed packages
-  -src [-y] [--build-only] <pkg>... Build locally. Also modifies -a and -au
+  -src [-y] [--build-only] <pkg>...    Require source builds, no binary fallback
+  --binary                            Override use.src for -a or -au
   -s <query>                    Search packages by name or description
   -i <pkg>                      Show package details
-  -a [-src] [-y] <pkg>...              Download, verify SHA256, and install packages
-  -au [-src] [-y] [pkg...|all]         Update packages and restore missing dependencies
+  -a [-src|--binary] [-y] <pkg>...     Install packages (see [pkg] use.src)
+  -au [-src|--binary] [-y] [pkg...|all]         Update packages and restore missing dependencies
   -r [-y] <pkg>...              Remove installed package files
   -rs [-y] <pkg>...             Remove packages and their unused dependencies
   --config | config             Show active /etc/wcl.conf settings
@@ -2013,16 +2016,18 @@ func main() {
 		} else {
 			err = cmdInfo(args[0])
 		}
-	case "-a", "install":
+	case "-a", "install", "-au", "update":
 		_ = ensureGlobalWCLConf(false)
-		if source {
-			err = cmdSource(args, autoYes, only)
-		} else {
+		args, mode, errMode := chooseMode(args, loadWCLConfig().Pkg.UseSrc, source)
+		if errMode != nil {
+			err = errMode
+		} else if cmd == "-au" || cmd == "update" {
+			err = cmdUpdate(args, autoYes, mode, only)
+		} else if mode == binaryInstall {
 			err = cmdInstall(args, autoYes)
+		} else {
+			err = cmdSource(args, autoYes, only, mode)
 		}
-	case "-au", "update":
-		_ = ensureGlobalWCLConf(false)
-		err = cmdUpdate(args, autoYes, source, only)
 	case "-r", "remove":
 		_ = ensureGlobalWCLConf(false)
 		err = cmdRemove(args, autoYes, false)

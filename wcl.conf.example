@@ -25,6 +25,9 @@ retries = 2
 # Number of packages downloaded in parallel (1..16).
 parallel_downloads = 4
 
+# Prefer local builds for -a and -au. Ask before using a binary on build failure.
+use.src = false
+
 # Verify SHA256 checksums of downloaded packages.
 verify_sha256 = true
 

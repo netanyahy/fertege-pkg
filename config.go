@@ -28,6 +28,7 @@ type PkgConfig struct {
 	Retries           int
 	ParallelDownloads int
 	VerifySHA256      bool
+	UseSrc            bool
 	AutoSync          bool
 	SyncTTL           int
 	KeepCache         bool
@@ -252,6 +253,8 @@ func applyPkgSetting(p *PkgConfig, key, val string) {
 		p.Retries = parseIntRange(val, p.Retries, 0, 10)
 	case "parallel_downloads":
 		p.ParallelDownloads = parseIntRange(val, p.ParallelDownloads, 1, 16)
+	case "use.src":
+		p.UseSrc = parseBool(val, p.UseSrc)
 	case "verify_sha256":
 		p.VerifySHA256 = parseBool(val, p.VerifySHA256)
 	case "auto_sync":
@@ -597,6 +600,7 @@ func cmdShowConfig() error {
 	fmt.Printf("  timeout             = %ds\n", cfg.Pkg.Timeout)
 	fmt.Printf("  retries             = %d\n", cfg.Pkg.Retries)
 	fmt.Printf("  parallel_downloads  = %d\n", cfg.Pkg.ParallelDownloads)
+	fmt.Printf("  use.src             = %t\n", cfg.Pkg.UseSrc)
 	fmt.Printf("  verify_sha256       = %t\n", cfg.Pkg.VerifySHA256)
 	fmt.Printf("  auto_sync           = %t (ttl: %ds)\n", cfg.Pkg.AutoSync, cfg.Pkg.SyncTTL)
 	fmt.Printf("  keep_cache          = %t (max: %d MB)\n", cfg.Pkg.KeepCache, cfg.Pkg.CacheMaxMB)
@@ -794,6 +798,7 @@ timeout = 120
 retries = 2
 parallel_downloads = 4
 verify_sha256 = true
+use.src = false
 auto_sync = false
 sync_ttl = 3600
 keep_cache = false

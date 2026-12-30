@@ -19,8 +19,8 @@ sudo fertege sync
 fertege -l [--installed]
 fertege -s <query>
 fertege -i <pkg>
-sudo fertege -a [-y] <pkg>...
-sudo fertege -au [-y] [pkg...|all]
+sudo fertege -a [--binary] [-y] <pkg>...
+sudo fertege -au [--binary] [-y] [pkg...|all]
 sudo fertege -au -src [pkg...|all]
 sudo fertege -src <pkg>...
 fertege -src --build-only <pkg>
@@ -85,6 +85,30 @@ the repository index. Use a trusted mirror. Builds require bubblewrap,
 user namespaces, a compiler and the project's build tools already installed.
 The isolated build runs offline with the host's /usr mounted read-only.
 Set `jobs` and `cflags` in the [build] section of /etc/wcl.conf.
+
+### Prefer source builds (1.1.7)
+
+Set this in the existing `[pkg]` section of `/etc/wcl.conf` and check it with
+`fertege --config`.
+
+```ini
+[pkg]
+use.src = true
+```
+
+With this setting, `fertege -a cava` and `fertege -au` try local builds for
+each package and its required dependencies. If a recipe is missing or the
+build fails, enter `y` to install that package from the binary repository
+and continue. Enter, `n`, or EOF stops the operation. Earlier installations
+remain in place. The fallback needs its own confirmation even with `-y` or
+`auto_confirm`. Source download, verification and installation errors stop
+the operation.
+
+The default is `use.src = false`. Use `fertege -a --binary cava` or
+`fertege -au --binary` to force binaries for one command. Explicit `-src`
+and `--build-only` require source builds and conflict with `--binary`.
+
+### Require source builds
 
 With `-a -src` or `-src <pkg>`, Fertege first builds missing and outdated
 dependencies from source, then builds the requested packages. Current

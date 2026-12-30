@@ -2,6 +2,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -192,10 +193,43 @@ bash wcl-build.sh`)
 	return exec.Command("tar", "-tJf", dir+"/out/package.txz").Run()
 }
 
+type installMode int
+
+const (
+	binaryInstall installMode = iota
+	preferSource
+	requireSource
+)
+
+func chooseMode(args []string, prefer, strict bool) ([]string, installMode, error) {
+	var names []string
+	binary := false
+	for _, arg := range args {
+		if arg == "--binary" {
+			binary = true
+		} else {
+			names = append(names, arg)
+		}
+	}
+	switch {
+	case binary && strict:
+		return nil, 0, fmt.Errorf("--binary conflicts with -src or --build-only")
+	case strict:
+		return names, requireSource, nil
+	case prefer && !binary:
+		return names, preferSource, nil
+	default:
+		return names, binaryInstall, nil
+	}
+}
+
 func splitSourceFlags(raw []string) ([]string, bool, bool) {
 	var args []string
 	source, only := false, false
 	for _, a := range raw {
+		if a == "--build-only" {
+			source = true
+		}
 		if a == "-src" {
 			source = true
 			continue
@@ -223,14 +257,14 @@ func splitSourceFlags(raw []string) ([]string, bool, bool) {
 	return clean, true, only
 }
 
-func sourceInstallPlan(idx *RepoIndex, inst map[string]InstalledRecord, args []string) ([]Package, error) {
+func sourceInstallPlan(idx *RepoIndex, inst map[string]InstalledRecord, args []string, mode installMode) ([]Package, error) {
 	plan, err := resolveDeps(idx, inst, args, true)
 	if err != nil {
 		return nil, err
 	}
 	var missing []string
 	for _, p := range plan {
-		if p.Source == nil {
+		if mode == requireSource && p.Source == nil {
 			missing = append(missing, p.Name+" "+p.Version)
 		}
 	}
@@ -241,7 +275,7 @@ func sourceInstallPlan(idx *RepoIndex, inst map[string]InstalledRecord, args []s
 	return plan, nil
 }
 
-func cmdSource(args []string, yes, only bool) error {
+func cmdSource(args []string, yes, only bool, mode installMode) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: fertege -src [-y] [--build-only] <pkg>...")
 	}
@@ -250,7 +284,12 @@ func cmdSource(args []string, yes, only bool) error {
 		return err
 	}
 	inst := loadInstalled()
-	plan, err := sourceInstallPlan(idx, inst, args)
+	if !only {
+		if err := migrateNames(idx, inst, args); err != nil {
+			return err
+		}
+	}
+	plan, err := sourceInstallPlan(idx, inst, args, mode)
 	if err != nil {
 		return err
 	}
@@ -258,7 +297,7 @@ func cmdSource(args []string, yes, only bool) error {
 	for _, name := range args {
 		explicit[name] = true
 	}
-	return sourcePlan(plan, inst, explicit, yes, only)
+	return sourcePlan(plan, inst, explicit, yes, only, mode)
 }
 
 // A missing recipe also blocks updates that require it, including cycles.
@@ -288,7 +327,7 @@ func blockedUpdates(plan []Package) map[string]string {
 	}
 }
 
-func sourcePlan(plan []Package, inst map[string]InstalledRecord, explicit map[string]bool, yes, only bool) error {
+func sourcePlan(plan []Package, inst map[string]InstalledRecord, explicit map[string]bool, yes, only bool, mode installMode) error {
 	cfg := loadWCLConfig()
 	flags, jobs, err := buildSettings(cfg)
 	if err != nil {
@@ -301,7 +340,9 @@ func sourcePlan(plan []Package, inst map[string]InstalledRecord, explicit map[st
 	blocked := map[string]string{}
 	if explicit == nil {
 		action = "update"
-		blocked = blockedUpdates(plan)
+		if mode == requireSource {
+			blocked = blockedUpdates(plan)
+		}
 	}
 	fmt.Printf("Local source %s: CFLAGS=%s  jobs=%s\n", action, flags, jobs)
 	var names []string
@@ -315,9 +356,12 @@ func sourcePlan(plan []Package, inst map[string]InstalledRecord, explicit map[st
 		if filepath.Base(p.Filename) != p.Filename || !strings.HasSuffix(p.Filename, ".txz") {
 			return fmt.Errorf("invalid filename")
 		}
-		size, kind := p.Source.Size, "source"
+		size, kind := p.Size, "no recipe, binary requires confirmation"
+		if p.Source != nil {
+			size, kind = p.Source.Size, "source"
+		}
 		if explicit != nil && !explicit[p.Name] {
-			kind = "source dependency"
+			kind = "dependency, " + kind
 		}
 		ver := p.Version
 		if old, ok := inst[p.Name]; ok {
@@ -331,12 +375,12 @@ func sourcePlan(plan []Package, inst map[string]InstalledRecord, explicit map[st
 	if len(selected) == 0 {
 		return fmt.Errorf("no buildable updates")
 	}
-	fmt.Println("Total download:", formatSize(total))
+	fmt.Println("Estimated download:", formatSize(total))
 	prompt := "Build locally and install? [y/N]: "
 	if only {
 		prompt = "Build locally without installing? [y/N]: "
 	}
-	if !yes && !confirmPrompt(prompt, false) {
+	if !yes && !(mode == preferSource && cfg.Pkg.AutoConfirm) && !confirmPrompt(prompt, false) {
 		fmt.Println("Aborted.")
 		return nil
 	}
@@ -353,8 +397,11 @@ func sourcePlan(plan []Package, inst map[string]InstalledRecord, explicit map[st
 		} else if _, exists := inst[p.Name]; !exists {
 			reason = "dep"
 		}
-		fmt.Println("Building locally:", p.Name)
+		if p.Source != nil {
+			fmt.Println("Building locally:", p.Name)
+		}
 		err = buildOne(p, cfg, flags, jobs, reason, only)
+		err = offerBinary(p, mode, only, err, func() error { return installPackage(p, reason, cfg) })
 		if err != nil {
 			return fmt.Errorf("%s: %w", p.Name, err)
 		}
@@ -371,7 +418,28 @@ func sourcePlan(plan []Package, inst map[string]InstalledRecord, explicit map[st
 	return nil
 }
 
+// A failed installation may have changed files already. Only failures before
+// installation, and never integrity errors, are eligible for a binary retry.
+type buildFailure struct{ error }
+
+func (e buildFailure) Unwrap() error { return e.error }
+
+func offerBinary(p Package, mode installMode, only bool, err error, install func() error) error {
+	var failure buildFailure
+	if mode != preferSource || only || !errors.As(err, &failure) {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "%s: %v\n", p.Name, err)
+	if !confirmPrompt(fmt.Sprintf("Install repository binary %s %s (%s) instead? [y/N]: ", p.Name, p.Version, formatSize(p.Size)), false) {
+		return fmt.Errorf("%w; binary declined (retry with fertege -a --binary %s)", err, p.Name)
+	}
+	return install()
+}
+
 func buildOne(p Package, cfg *WCLConfig, flags, jobs, reason string, only bool) error {
+	if p.Source == nil {
+		return buildFailure{errors.New("missing source recipe")}
+	}
 	dir, err := os.MkdirTemp("/tmp", "fertege-src-")
 	if err != nil {
 		return err
@@ -381,7 +449,7 @@ func buildOne(p Package, cfg *WCLConfig, flags, jobs, reason string, only bool) 
 		return err
 	}
 	if err = compileLocal(dir, p, flags, jobs); err != nil {
-		return err
+		return buildFailure{err}
 	}
 	path := dir + "/out/package.txz"
 	if only {
