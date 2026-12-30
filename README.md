@@ -21,6 +21,9 @@ fertege -s <query>
 fertege -i <pkg>
 sudo fertege -a [-y] <pkg>...
 sudo fertege -au [-y] [pkg...|all]
+sudo fertege -au -src [pkg...|all]
+sudo fertege -src <pkg>...
+fertege -src --build-only <pkg>
 sudo fertege -r [-y] <pkg>...
 sudo fertege -rs [-y] <pkg>...
 fertege --config
@@ -71,3 +74,23 @@ Since 1.1.2, install and update follow previous_names for renamed WCL packages. 
 ## License
 
 BSD-2-Clause — see [LICENSE](LICENSE).
+
+
+## Local source builds
+[Browse source packages](https://pkg.ptzcats.ru/src/) · Available since Fertege 1.1.5.
+
+Run `fertege sync` as root to refresh recipe availability. Use `-src` before
+or after `-a` or `-au`. The client checks the source archive SHA256 against
+the repository index. Use a trusted mirror. Builds require bubblewrap,
+user namespaces, a compiler and the project's build tools already installed.
+The isolated build runs offline with the host's /usr mounted read-only.
+Set `jobs` and `cflags` in the [build] section of /etc/wcl.conf.
+
+With `-a -src` or `-src <pkg>`, Fertege first builds missing and outdated
+dependencies from source, then builds the requested packages. Current
+dependencies are reused. If any recipe is missing, installation stops
+before making changes. With `-au -src`, every package in the update plan
+requires a source recipe. Missing recipes block dependent updates and
+produce a nonzero exit status. An unsuccessful build stops the transaction.
+Previously installed updates remain in place. Use `--build-only` to keep
+the resulting TXZ files in the current directory without installing them.

@@ -34,7 +34,7 @@ import (
 const (
 	defaultRepoURL    = "https://pkg.ptzcats.ru"
 	defaultFallbackIP = "192.168.5.45"
-	version           = "1.1.4"
+	version           = "1.1.5"
 )
 
 var (
@@ -96,18 +96,19 @@ type RepoIndex struct {
 }
 
 type Package struct {
-	displayColor  string   // Only used in a transaction plan. Never stored in the index.
-	PreviousNames []string `json:"previous_names,omitempty"`
-	Name          string   `json:"name"`
-	Version       string   `json:"version"`
-	Arch          string   `json:"arch"`
-	Category      string   `json:"category"`
-	Filename      string   `json:"filename"`
-	URL           string   `json:"url"`
-	Size          int64    `json:"size"`
-	SHA256        string   `json:"sha256"`
-	Deps          []string `json:"deps"`
-	Description   string   `json:"description"`
+	Source        *SourceInfo `json:"source,omitempty"`
+	displayColor  string      // Only used in a transaction plan. Never stored in the index.
+	PreviousNames []string    `json:"previous_names,omitempty"`
+	Name          string      `json:"name"`
+	Version       string      `json:"version"`
+	Arch          string      `json:"arch"`
+	Category      string      `json:"category"`
+	Filename      string      `json:"filename"`
+	URL           string      `json:"url"`
+	Size          int64       `json:"size"`
+	SHA256        string      `json:"sha256"`
+	Deps          []string    `json:"deps"`
+	Description   string      `json:"description"`
 }
 
 type InstalledRecord struct {
@@ -770,6 +771,10 @@ func installPackage(p Package, reason string, cfg *WCLConfig) error {
 		return err
 	}
 
+	return installArchive(p, reason, cfg, txzPath)
+}
+
+func installArchive(p Package, reason string, cfg *WCLConfig, txzPath string) error {
 	// Stage into temporary directory via `xz -dc | tar -xp` so symlinks, hardlinks, permissions, xattrs are preserved cleanly
 	stageDir, err := os.MkdirTemp("", "fertege-stage-*")
 	if err != nil {
@@ -1582,7 +1587,7 @@ func recoverEmptyRecords(idx *RepoIndex, inst map[string]InstalledRecord) {
 	}
 }
 
-func cmdUpdate(args []string, autoYes bool) error {
+func cmdUpdate(args []string, autoYes, source, only bool) error {
 	if err := cmdSync(); err != nil {
 		return err
 	}
@@ -1618,6 +1623,9 @@ func cmdUpdate(args []string, autoYes bool) error {
 	var totalBytes int64
 	cfg := loadWCLConfig()
 	markPlan(toUpdate, args, inst, true)
+	if source {
+		return sourcePlan(toUpdate, inst, nil, autoYes, only)
+	}
 	fmt.Println("Packages to update:")
 	for _, p := range toUpdate {
 		totalBytes += p.Size
@@ -1898,10 +1906,11 @@ Usage:
 
   sync                          Update local package index
   -l [--installed]              List available or installed packages
+  -src [-y] [--build-only] <pkg>... Build locally. Also modifies -a and -au
   -s <query>                    Search packages by name or description
   -i <pkg>                      Show package details
-  -a [-y] <pkg>...              Download, verify SHA256, and install packages
-  -au [-y] [pkg...|all]         Update packages and restore missing dependencies
+  -a [-src] [-y] <pkg>...              Download, verify SHA256, and install packages
+  -au [-src] [-y] [pkg...|all]         Update packages and restore missing dependencies
   -r [-y] <pkg>...              Remove installed package files
   -rs [-y] <pkg>...             Remove packages and their unused dependencies
   --config | config             Show active /etc/wcl.conf settings
@@ -1981,6 +1990,7 @@ func main() {
 		usage()
 		os.Exit(1)
 	}
+	rest, source, only := splitSourceFlags(rest)
 	cmd := rest[0]
 	args, autoYes := splitYesFlag(rest[1:])
 	var err error
@@ -2005,10 +2015,14 @@ func main() {
 		}
 	case "-a", "install":
 		_ = ensureGlobalWCLConf(false)
-		err = cmdInstall(args, autoYes)
+		if source {
+			err = cmdSource(args, autoYes, only)
+		} else {
+			err = cmdInstall(args, autoYes)
+		}
 	case "-au", "update":
 		_ = ensureGlobalWCLConf(false)
-		err = cmdUpdate(args, autoYes)
+		err = cmdUpdate(args, autoYes, source, only)
 	case "-r", "remove":
 		_ = ensureGlobalWCLConf(false)
 		err = cmdRemove(args, autoYes, false)
